@@ -22,5 +22,8 @@ testdata/
 node_modules/
 client/ui/dist/
 
+# 客户端安装包（分发包，不入库）
+release/
+
 # 编译产物
 *.class

@@ -41,15 +41,35 @@
 | 跨租户访问 | 404/403，不泄漏存在性 | 通过 |
 | 审计脱敏 | 无 DEK/KEK/Token/明文 | 通过 |
 
-## 4. 未纳入自动化
+## 4. 安装包安装测试
+
+在 Windows 上以静默方式（`/S`）实测，记录安装器退出码与安装目录内容：
+
+| 场景 | 结果 |
+|---|---|
+| 已有 WebView2 → 离线包静默安装 | 退出码 0，装入 `%LOCALAPPDATA%\PLM Security Client` |
+| 安装内容完整性 | `plm-security-client.exe`、`uninstall.exe`、`WebView2Loader.dll` 齐全，版本 1.0.0 |
+| 标准版（在线）覆盖安装 | 退出码 0 |
+| 卸载 | 退出码 0，安装目录完全移除 |
+| 卸载后重装离线包 | 退出码 0，文件齐全 |
+| 离线安装器来源校验 | 数字签名 Valid，主体 `CN=Microsoft Corporation`，大小与官方 `Content-Length` 一致 |
+
+尚未覆盖（需无 WebView2 的干净 Win10 虚拟机）：
+
+- 无 WebView2 时的离线安装（预期先装 Runtime 再装客户端）
+- 无 WebView2 且无外网时的在线安装（预期失败并中止，不安装客户端）
+- WebView2 安装失败时的中止行为（模板逻辑为失败即 Abort，未构造真实失败场景）
+
+## 5. 未纳入自动化
 
 - 授权超时（PENDING→EXPIRED、408）：需短 TTL 环境，逻辑已实现。
 - 重复授权请求：决策 CAS 已实现（409），需并发注入环境。
 - 大文件（>1 GB）流式解密压力：按 64KB 分块设计，未做基准测试。
 
-## 5. 复现环境
+## 6. 复现环境
 
 - 服务端：`docker compose up -d --build security-server`，`http://localhost:18090/api/v1/health`。
 - 测试租户：`tenant-A / alice / alice-pass-123`；控制台 `admin / admin12345`。
-- 客户端：`client/src-tauri/target/release/plm-security-client.exe`
-  （构建必须带 `--features custom-protocol`，否则界面不内嵌）。
+- 客户端：开发版 `client/src-tauri/target/release/plm-security-client.exe`
+  （构建必须带 `--features custom-protocol`，否则界面不内嵌）；
+  分发版为 `release/PLM-Security-Client-Standard-Setup.exe` 与 `release/PLM-Security-Client-Offline-Setup.exe`。

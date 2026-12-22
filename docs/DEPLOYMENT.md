@@ -149,6 +149,8 @@ powershell -ExecutionPolicy Bypass -File scripts\verify-demo.ps1
 
 ## 12. 客户端构建与发布
 
+### 12.1 开发编译
+
 ```powershell
 # 1) 前端产物（Tauri 从这里内嵌）
 cd client/ui
@@ -167,4 +169,37 @@ client/src-tauri/target/release/plm-security-client.exe
 - 客户端数据目录：`%APPDATA%\PLMSecurity`（可用 `PLMSEC_HOME` 覆盖），
   含 `device.key`、`agent.key`、`session.bin`、`client.db`、`cache/`。
 - 换机器/换 Windows 用户后 DPAPI 无法解开旧文件，需要重新登录并重新生成 KEK。
+- 本机 KEK 不随账号漫游，**客户端自管文件只在创建它的设备上可解密**；跨机器共享请走平台托管通道。
 - 端到端自测：`PLMSEC_E2E_BASE=http://localhost:18090 cargo test -p plmsec-client --test e2e_modes -- --test-threads=1`。
+
+### 12.2 安装包（NSIS）
+
+两种安装包，差异只在 WebView2 Runtime 的获取方式：
+
+| 产物 | 配置 | 体积 | 适用 |
+|---|---|---|---|
+| `PLM-Security-Client-Standard-Setup.exe` | `webviewInstallMode: downloadBootstrapper` | ~3 MB | 目标机能访问 `go.microsoft.com` |
+| `PLM-Security-Client-Offline-Setup.exe` | `webviewInstallMode: offlineInstaller` | ~289 MB | 内网/无外网，内嵌微软官方离线安装器 |
+
+构建命令（在 `client/src-tauri` 下）：
+
+```powershell
+# 先改 tauri.conf.json 的 bundle.windows.webviewInstallMode.type
+../ui/node_modules/.bin/tauri build --bundles nsis
+```
+
+产物在 `client/src-tauri/target/release/bundle/nsis/`，复制到 `release/` 并按上表命名（`release/` 已加入 .gitignore）。
+
+安装器行为（Tauri NSIS 模板内置，无需自己写）：
+
+1. 读注册表 GUID `{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}` 检测 WebView2 Runtime
+2. 已安装 → 跳过
+3. 未安装 → 静默执行 Runtime 安装器（在线版联网下载，离线版用包内文件）
+4. 校验退出码（`0` / `3010` 视为成功）
+5. 失败 → 弹错误并中止，不会继续安装客户端（不会出现「装成功但打不开」）
+
+依赖与缓存：
+
+- NSIS 工具链缓存在 `%LOCALAPPDATA%\tauri\NSIS`，插件在 `%LOCALAPPDATA%\tauri\NSIS-plugins`；缺失时 bundler 会尝试从 GitHub 下载，网络差会报 `io: unexpected end of file`。可用 `NSIS_PATH` 指定本地目录绕过下载。
+- 离线版所需的 WebView2 离线安装器缓存在 `%LOCALAPPDATA%\tauri\x64\<guid>\MicrosoftEdgeWebView2RuntimeInstallerX64.exe`（约 281 MB，可断点续传）。下载完成后应校验数字签名主体为 `CN=Microsoft Corporation` 且大小与官方 `Content-Length` 一致。
+- 不要裁剪 Fixed Runtime 目录来减小体积，行为不稳定且不受支持。

@@ -224,6 +224,10 @@ public class SecurityHandler {
         return req.bodyToMono(Map.class).flatMap(body -> Mono.fromCallable(() -> {
             SessionService.Session admin = sessions.require(bearer(req));
             String id = req.pathVariable("id");
+            // 禁止自我吊销：零件设备被吊销后无法重新注册（同指纹直接 40303），只能由管理员恢复
+            if (id.equals(admin.deviceId())) {
+                throw Errors.biz(Errors.BAD_REQUEST, "不能吊销当前正在使用的设备，请从其他设备或管理控制台操作");
+            }
             devices.disable(admin.tenantId(), id, str(body, "reason"));
             sessions.revokeByDevice(admin.tenantId(), id);
             audit.record(admin.tenantId(), "DEVICE_DISABLE", "OK", admin.userId(), null,
@@ -282,6 +286,8 @@ public class SecurityHandler {
             InputStream in = FluxStreams.from(body);
             SecFile f = files.upload(tenantId, fileId, fileName, plmFileId, plmInstanceId,
                     projectId, userId, level, in, declared);
+            // 上传者对自己的文件天然具备下载与解密权限，避免"刚上传却下载 40302"
+            files.grant(userId, tenantId, f.getFileId(), true, true, "AUTO", "UPLOAD");
             audit.record(tenantId, "UPLOAD", "OK", userId, null, deviceId, null,
                     fileId, fileName, projectId, req.headers().firstHeader("X-Request-Id"),
                     null, ip(req.exchange().getRequest()), null, null, null, null);
@@ -444,12 +450,16 @@ public class SecurityHandler {
      *
      * <p>返回值中的 wrappedDek 由客户端 KEK 加密，服务端无法解开；
      * 传输仍需 TLS + 会话认证，且只有 KEK 归属设备可取。</p>
+     *
+     * <p>这里刻意不做「用户对该文件的授权」校验：反向授权审批的典型场景就是
+     * 请求方（PLM/控制台）尚无该文件权限、由 KEK 归属设备审批放行；
+     * 若在此处要求授权，审批时客户端取不到 Wrapped DEK，会形成死锁。
+     * 真正的访问边界是「设备是否为该 KEK 的唯一归属设备」，见下方 DEVICE_MISMATCH 校验。</p>
      */
     public Mono<ServerResponse> wrappedDek(ServerRequest req) {
         return Mono.fromCallable(() -> {
             SessionService.Session s = sessions.require(bearer(req));
             String fileId = req.pathVariable("id");
-            files.requireAuthz(s.tenantId(), fileId, s.userId(), true);
             SecFile f = files.require(s.tenantId(), fileId);
             if (!"CLIENT_MANAGED".equals(f.getKeyMode())) {
                 throw Errors.biz(Errors.BAD_REQUEST, "该文件由服务端托管密钥，无需客户端解包");
@@ -686,6 +696,8 @@ public class SecurityHandler {
                     f = files.uploadCipher(tenantId, fileId, fileName, plmFileId,
                             plmInstanceId, projectId, session.userId(), level, dek, cipherTmp);
                 }
+                // 上传者对自己的文件天然具备下载与解密权限
+                files.grant(session.userId(), tenantId, f.getFileId(), true, true, "AUTO", "UPLOAD");
 
                 audit.record(tenantId, "UPLOAD_CIPHER", "OK", session.userId(), null,
                         session.deviceId(), null, fileId, fileName, projectId,

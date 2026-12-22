@@ -9,11 +9,13 @@ import com.mileworks.security.config.SecurityProperties;
 import com.mileworks.security.crypto.CryptoService;
 import com.mileworks.security.entity.SecAuditLog;
 import com.mileworks.security.entity.SecFile;
+import com.mileworks.security.entity.SecDevice;
 import com.mileworks.security.entity.SecKek;
 import com.mileworks.security.entity.SecTenant;
 import com.mileworks.security.entity.SecUser;
 import com.mileworks.security.kms.OpenBaoKeyService;
 import com.mileworks.security.mapper.SecAuditLogMapper;
+import com.mileworks.security.mapper.SecDeviceMapper;
 import com.mileworks.security.mapper.SecFileMapper;
 import com.mileworks.security.mapper.SecKekMapper;
 import com.mileworks.security.mapper.SecTenantMapper;
@@ -70,6 +72,7 @@ public class ConsoleService {
     private final SecFileMapper fileMapper;
     private final SecAuditLogMapper auditMapper;
     private final SecUserMapper userMapper;
+    private final SecDeviceMapper deviceMapper;
     private final AuditService audit;
     /** 客户自管文件解密：必须走客户端反向授权，服务端不持有该 KEK */
     private final com.mileworks.security.service.ClientKekService clientKeks;
@@ -79,7 +82,8 @@ public class ConsoleService {
                           ObjectStore store, OpenBaoKeyService bao, SecurityProperties props,
                           SettingsService settings, SecTenantMapper tenantMapper,
                           SecKekMapper kekMapper, SecFileMapper fileMapper,
-                          SecAuditLogMapper auditMapper, SecUserMapper userMapper, AuditService audit,
+                          SecAuditLogMapper auditMapper, SecUserMapper userMapper,
+                          SecDeviceMapper deviceMapper, AuditService audit,
                           com.mileworks.security.service.ClientKekService clientKeks,
                           com.mileworks.security.service.ClientChannelService channel) {
         this.tenants = tenants;
@@ -94,6 +98,7 @@ public class ConsoleService {
         this.fileMapper = fileMapper;
         this.auditMapper = auditMapper;
         this.userMapper = userMapper;
+        this.deviceMapper = deviceMapper;
         this.audit = audit;
         this.clientKeks = clientKeks;
         this.channel = channel;
@@ -312,6 +317,38 @@ public class ConsoleService {
         for (SecUser u : rows) {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("userId", u.getId());
+            m.put("username", u.getUsername());
+            m.put("displayName", u.getDisplayName());
+            m.put("email", u.getEmail());
+            m.put("role", u.getRole());
+            m.put("status", u.getStatus());
+            m.put("plmUserId", u.getPlmUserId());
+            m.put("lastLoginTime", u.getLastLoginTime() == null ? null : u.getLastLoginTime().toString());
+            m.put("createdAt", u.getCreateTime() == null ? null : u.getCreateTime().toString());
+            out.add(m);
+        }
+        return out;
+    }
+
+    /** 平台级用户列表：不传租户表示全部，关键字匹配用户名 / 显示名 */
+    public List<Map<String, Object>> platformUsers(String tenantCode, String keyword) {
+        LambdaQueryWrapper<SecUser> w = new LambdaQueryWrapper<SecUser>()
+                .eq(SecUser::getDelFlag, 0);
+        if (tenantCode != null && !tenantCode.isBlank()) {
+            w.eq(SecUser::getTenantId, tenantCode);
+        }
+        String kw = blankToNull(keyword);
+        if (kw != null) {
+            w.and(x -> x.like(SecUser::getUsername, kw).or().like(SecUser::getDisplayName, kw));
+        }
+        w.orderByAsc(SecUser::getTenantId).orderByAsc(SecUser::getUsername);
+        Map<String, String> names = tenantNames();
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (SecUser u : userMapper.selectList(w)) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("userId", u.getId());
+            m.put("tenantCode", u.getTenantId());
+            m.put("tenantName", names.getOrDefault(u.getTenantId(), u.getTenantId()));
             m.put("username", u.getUsername());
             m.put("displayName", u.getDisplayName());
             m.put("email", u.getEmail());
@@ -871,6 +908,106 @@ public class ConsoleService {
         out.put("fileId", fileId);
         out.put("deleted", true);
         out.put("cipherRemoved", !store.exists(f.getObjectKey()));
+        return out;
+    }
+
+    /**
+     * 批量删除：逐个处理，单个失败不影响其余。
+     *
+     * <p>每个文件按自身 tenant_id 定位（前端传入的租户只用于限定范围），
+     * 删除即软删元数据 + 移除对象存储中的密文，操作全部写入审计。</p>
+     */
+    public Map<String, Object> deleteFiles(List<String> fileIds, String tenantCode, AuditActor actor) {
+        if (fileIds == null || fileIds.isEmpty()) {
+            throw Errors.biz(Errors.BAD_REQUEST, "请选择要删除的文件");
+        }
+        if (fileIds.size() > 200) {
+            throw Errors.biz(Errors.BAD_REQUEST, "单次最多删除 200 个文件");
+        }
+        int deleted = 0;
+        List<Map<String, Object>> failures = new ArrayList<>();
+        for (String raw : fileIds) {
+            String fileId = raw == null ? null : raw.trim();
+            if (fileId == null || fileId.isEmpty()) continue;
+            SecFile f = null;
+            try {
+                f = fileMapper.selectOne(new LambdaQueryWrapper<SecFile>()
+                        .eq(SecFile::getFileId, fileId).eq(SecFile::getDelFlag, 0)
+                        .eq(SecFile::getStatus, "ACTIVE"));
+                if (f == null) throw Errors.biz(Errors.FILE_NOT_FOUND, "文件不存在或已删除");
+                if (tenantCode != null && !tenantCode.isBlank() && !tenantCode.equals(f.getTenantId())) {
+                    throw Errors.biz(Errors.CROSS_TENANT, "文件不属于当前租户");
+                }
+                files.delete(f.getTenantId(), fileId);
+                record(actor, f.getTenantId(), "FILE_DELETE", "OK", fileId, f.getFileName(), null, null);
+                deleted++;
+            } catch (Errors.BizException e) {
+                Map<String, Object> fail = new LinkedHashMap<>();
+                fail.put("fileId", fileId);
+                fail.put("code", e.getCode());
+                fail.put("message", e.getMessage());
+                failures.add(fail);
+                record(actor, f == null ? tenantCode : f.getTenantId(), "FILE_DELETE", "FAIL",
+                        fileId, f == null ? null : f.getFileName(),
+                        String.valueOf(e.getCode()), e.getMessage());
+            }
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("total", fileIds.size());
+        out.put("deleted", deleted);
+        out.put("failed", failures.size());
+        out.put("failures", failures);
+        return out;
+    }
+
+    // ==================== 设备 ====================
+
+    /** 平台级设备列表：设备被吊销后无法自行重新注册，管理员可在此恢复 */
+    public List<Map<String, Object>> deviceViews(String tenantCode) {
+        LambdaQueryWrapper<SecDevice> w = new LambdaQueryWrapper<SecDevice>()
+                .eq(SecDevice::getDelFlag, 0);
+        if (tenantCode != null && !tenantCode.isBlank()) {
+            w.eq(SecDevice::getTenantId, tenantCode);
+        }
+        w.orderByDesc(SecDevice::getCreateTime).last("limit 500");
+        Map<String, String> names = tenantNames();
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (SecDevice d : deviceMapper.selectList(w)) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("deviceId", d.getId());
+            m.put("tenantCode", d.getTenantId());
+            m.put("tenantName", names.getOrDefault(d.getTenantId(), d.getTenantId()));
+            m.put("userId", d.getUserId());
+            m.put("deviceName", d.getDeviceName());
+            m.put("osInfo", d.getOsInfo());
+            m.put("appVersion", d.getAppVersion());
+            m.put("status", d.getStatus());
+            m.put("fingerprint", d.getFingerprint());
+            m.put("createTime", d.getCreateTime() == null ? null : d.getCreateTime().toString());
+            m.put("lastSeenTime", d.getLastSeenTime() == null ? null : d.getLastSeenTime().toString());
+            out.add(m);
+        }
+        return out;
+    }
+
+    /** 恢复被吊销（禁用）的设备 */
+    public Map<String, Object> enableDevice(String tenantCode, String deviceId, AuditActor actor) {
+        SecDevice d = deviceMapper.selectOne(new LambdaQueryWrapper<SecDevice>()
+                .eq(SecDevice::getId, deviceId).eq(SecDevice::getTenantId, tenantCode)
+                .eq(SecDevice::getDelFlag, 0));
+        if (d == null) throw Errors.biz(Errors.FILE_NOT_FOUND, "设备不存在或不属于该租户");
+        boolean changed = !"ACTIVE".equals(d.getStatus());
+        if (changed) {
+            d.setStatus("ACTIVE");
+            d.setUpdateTime(LocalDateTime.now());
+            deviceMapper.updateById(d);
+            record(actor, tenantCode, "DEVICE_ENABLE", "OK", null, null, null, null);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("deviceId", d.getId());
+        out.put("deviceName", d.getDeviceName());
+        out.put("status", d.getStatus());
+        out.put("changed", changed);
         return out;
     }
 

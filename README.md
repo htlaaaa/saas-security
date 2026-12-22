@@ -104,3 +104,5 @@ powershell -ExecutionPolicy Bypass -File scripts\start-demo.ps1 -Build
 - 下载：按文件 `key_mode` 分派——托管文件由服务端解密给明文，自管文件取密文在本机解密。
 - 授权：服务端/控制台需要自管文件明文时，客户端在“授权中心”自动或人工批准。
 - 构建：`cd client/src-tauri && cargo build --release --features custom-protocol`（必须带该 feature 才会内嵌界面）。
+- 分发：`release/` 下有两个 NSIS 安装包——`PLM-Security-Client-Standard-Setup.exe`（约 3 MB，安装时联网装 WebView2）与 `PLM-Security-Client-Offline-Setup.exe`（约 289 MB，内嵌 WebView2 离线安装器），详见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) 第 12 节。
+- 限制：本机 KEK 绑定设备与 Windows 用户，自管文件只能在原设备解密；跨机器共享请用平台托管通道。

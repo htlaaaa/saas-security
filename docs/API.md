@@ -50,6 +50,7 @@ X-Tenant-Id: <tenantCode>   // 文件相关接口；为空表示全部租户（�
 | GET | `/tenants/{code}/users` | 租户用户列表 |
 | POST | `/tenants/{code}/users` | Body: `username,displayName?,email?,role?`；创建租户用户 |
 | POST | `/tenants/{code}/users/{userId}/status` | Body: `{"status":"ACTIVE"\|"DISABLED"}` |
+| GET | `/users?tenantId=&q=` | 平台级用户列表（跨租户，关键字匹配用户名/显示名） |
 
 `rewrap` 响应：
 
@@ -69,6 +70,7 @@ X-Tenant-Id: <tenantCode>   // 文件相关接口；为空表示全部租户（�
 | GET | `/files/{fileId}/cipher?tenantId=` | 下载密文（`X-Cipher-Magic: TRD1`） |
 | GET | `/files/{fileId}/download?tenantId=` | 解密并下载；响应头 `X-Integrity-Ok`、`X-Key-Version`、`X-Plain-Sha256` |
 | DELETE | `/files/{fileId}?tenantId=` | 删除密文与元数据 |
+| POST | `/files/batch-delete` | Body: `{"fileIds":[]}`；逐个删除，返回 `deleted/failed/failures` |
 
 上传响应 `data.checks` 为真实检查项：文件校验、DEK、AES-256-GCM、Wrapped DEK、密文落盘。
 

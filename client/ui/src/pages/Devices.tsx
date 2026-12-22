@@ -73,7 +73,7 @@ export default function Devices({ state, onRefresh }: Props) {
     <div className="page">
       <PageHeader
         title="设备管理"
-        desc="设备私钥与设备身份绑定；吊销后该设备无法继续申请解密授权"
+        desc="每台安装客户端的电脑就是一台设备。设备用本机私钥证明身份，服务端只认已注册的设备；吊销等于把这台电脑拉黑，之后它既不能登录，也不能代表你审批解密"
         actions={
           <button className="btn ghost" type="button" onClick={() => void load()} disabled={loading}>
             刷新
@@ -126,8 +126,8 @@ export default function Devices({ state, onRefresh }: Props) {
 
       <section className="card">
         <div className="card-head">
-          <h2 className="card-title">已注册设备（{rows.length}）</h2>
-          <span className="muted small">数据来自服务端</span>
+          <h2 className="card-title">本账号下的设备（{rows.length}）</h2>
+          <span className="muted small">服务端记录，决定哪台电脑能登录与审批解密</span>
         </div>
         {loading ? (
           <Spinner text="加载设备列表" />
@@ -165,10 +165,11 @@ export default function Devices({ state, onRefresh }: Props) {
                     <button
                       className="btn ghost danger"
                       type="button"
-                      disabled={d.status === "DISABLED"}
+                      disabled={d.status === "DISABLED" || d.current}
+                      title={d.current ? "不能吊销正在使用的本机，请到另一台设备或管理控制台操作" : ""}
                       onClick={() => setTarget(d)}
                     >
-                      吊销
+                      {d.current ? "本机" : d.status === "DISABLED" ? "已吊销" : "吊销"}
                     </button>
                   </td>
                 </tr>

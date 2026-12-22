@@ -22,6 +22,7 @@ import java.io.InputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -218,7 +219,35 @@ public class ConsoleHandler {
                 .onErrorResume(this::handleError);
     }
 
+    // ==================== 设备 ====================
+
+    public Mono<ServerResponse> devices(ServerRequest req) {
+        return Mono.fromCallable(() -> {
+            auth(req);
+            return R.ok(console.deviceViews(tenant(req)));
+        }).subscribeOn(Schedulers.boundedElastic()).flatMap(this::ok)
+                .onErrorResume(this::handleError);
+    }
+
+    public Mono<ServerResponse> enableDevice(ServerRequest req) {
+        return Mono.fromCallable(() -> {
+            ConsoleSessionService.ConsoleSession s = auth(req);
+            return R.ok(console.enableDevice(req.pathVariable("code"),
+                    req.pathVariable("deviceId"), actor(s)));
+        }).subscribeOn(Schedulers.boundedElastic()).flatMap(this::ok)
+                .onErrorResume(this::handleError);
+    }
+
     // ==================== 租户用户 ====================
+
+    /** 平台级用户列表：可按租户筛选、按用户名/显示名搜索 */
+    public Mono<ServerResponse> platformUsers(ServerRequest req) {
+        return Mono.fromCallable(() -> {
+            auth(req);
+            return R.ok(console.platformUsers(tenant(req), req.queryParam("q").orElse(null)));
+        }).subscribeOn(Schedulers.boundedElastic()).flatMap(this::ok)
+                .onErrorResume(this::handleError);
+    }
 
     public Mono<ServerResponse> tenantUsers(ServerRequest req) {
         return Mono.fromCallable(() -> {
@@ -373,6 +402,25 @@ public class ConsoleHandler {
             ConsoleSessionService.ConsoleSession s = auth(req);
             return R.ok(console.deleteFile(tenant(req), req.pathVariable("fileId"), actor(s)));
         }).subscribeOn(Schedulers.boundedElastic()).flatMap(this::ok)
+                .onErrorResume(this::handleError);
+    }
+
+    /** 批量删除文件：Body { fileIds: [], tenantId?: "" } */
+    public Mono<ServerResponse> batchDeleteFiles(ServerRequest req) {
+        return req.bodyToMono(Map.class).defaultIfEmpty(Map.of())
+                .flatMap(body -> Mono.fromCallable(() -> {
+                    ConsoleSessionService.ConsoleSession s = auth(req);
+                    Object raw = body.get("fileIds");
+                    List<String> ids = new java.util.ArrayList<>();
+                    if (raw instanceof List<?> list) {
+                        for (Object o : list) {
+                            if (o != null) ids.add(String.valueOf(o));
+                        }
+                    }
+                    String tenantCode = str(body, "tenantId");
+                    if (tenantCode == null || tenantCode.isBlank()) tenantCode = tenant(req);
+                    return R.ok(console.deleteFiles(ids, tenantCode, actor(s)));
+                }).subscribeOn(Schedulers.boundedElastic())).flatMap(this::ok)
                 .onErrorResume(this::handleError);
     }
 

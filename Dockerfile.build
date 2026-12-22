@@ -1,0 +1,25 @@
+# ---- 全量构建镜像：在 Docker 内完成 Maven 构建（无需本机 Maven）----
+#   docker build -f Dockerfile.build -t file-security-platform:latest .
+FROM maven:3.9-eclipse-temurin-17 AS build
+WORKDIR /build
+COPY pom.xml .
+RUN mvn -B -q -DskipTests dependency:go-offline
+COPY src ./src
+RUN mvn -B -q -DskipTests package
+
+FROM eclipse-temurin:17-jre-alpine
+RUN addgroup -g 10001 -S app && adduser -u 10001 -S -G app app \
+    && mkdir -p /app /data/cipher /data/workspace /data/tmp \
+    && chown -R app:app /app /data
+WORKDIR /app
+COPY --from=build /build/target/plm-security-server.jar /app/app.jar
+COPY deploy/docker-entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+USER app
+EXPOSE 18090
+ENV JAVA_OPTS="-XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError" \
+    SEC_SERVER_PORT=18090 \
+    SEC_STORAGE_ROOT=/data/cipher
+HEALTHCHECK --interval=15s --timeout=5s --start-period=90s --retries=6 \
+    CMD wget -q -O /dev/null "http://127.0.0.1:${SEC_SERVER_PORT}/api/v1/health" || exit 1
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

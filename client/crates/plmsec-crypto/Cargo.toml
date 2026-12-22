@@ -1,0 +1,16 @@
+[package]
+name = "plmsec-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TRD1 文件加密容器（AES-256-GCM 分块）与 Java 端字节级兼容"
+
+[dependencies]
+aes-gcm = { version = "0.10", features = ["aes"] }
+sha2 = "0.10"
+rand = "0.8"
+thiserror = "1"
+zeroize = { version = "1", features = ["zeroize_derive"] }
+
+[dev-dependencies]
+hex = "0.4"

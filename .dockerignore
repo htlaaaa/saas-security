@@ -1,0 +1,17 @@
+# 只把可执行 jar 放进构建上下文（其余构建产物不进入镜像）
+target/*
+!target/plm-security-server.jar
+data/
+logs/
+.secrets/
+testdata/
+docs/
+prototype/
+client/
+.screenshots/
+.idea/
+.github/
+*.iml
+.git
+.gitignore
+README.md

@@ -1,0 +1,25 @@
+[package]
+name = "plmsec-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PLM Security 客户端核心：设备身份、Key Agent、加密上传与授权下载（Tauri 与 CLI 共用）"
+
+[dependencies]
+plmsec-crypto = { path = "../plmsec-crypto" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rsa = { version = "0.9", features = ["sha2"] }
+sha2 = "0.10"
+aes-gcm = { version = "0.10", features = ["aes"] }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.8"
+thiserror = "1"
+zeroize = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

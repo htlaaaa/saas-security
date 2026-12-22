@@ -1,0 +1,49 @@
+spring:
+  datasource:
+    driver-class-name: org.postgresql.Driver
+    url: ${SEC_DB_URL}
+    username: ${SEC_DB_USER}
+    password: ${SEC_DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 30
+  data:
+    redis:
+      host: ${SEC_REDIS_HOST}
+      port: ${SEC_REDIS_PORT:6379}
+      password: ${SEC_REDIS_PASSWORD}
+      timeout: 5s
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+    clean-disabled: true
+
+security:
+  storage:
+    type: ${SEC_STORAGE_TYPE:s3}
+    root: ${SEC_STORAGE_ROOT:/data/cipher}
+    endpoint: ${SEC_MINIO_ENDPOINT:}
+    access-key: ${SEC_MINIO_AK:}
+    secret-key: ${SEC_MINIO_SK:}
+    bucket: ${SEC_MINIO_BUCKET:local-cipher}
+  kms:
+    address: ${SEC_OPENBAO_ADDR}
+    mount: ${SEC_OPENBAO_MOUNT:transit}
+    key-prefix: ${SEC_OPENBAO_KEY_PREFIX:plm-kek}
+    dev-token: ""
+    role-id: ${SEC_OPENBAO_ROLE_ID:}
+    secret-id: ${SEC_OPENBAO_SECRET_ID:}
+  auth:
+    # 生产默认关闭自动建用户；仅本地回归测试可临时打开
+    dev-mode: ${SEC_AUTH_DEV_MODE:false}
+  workspace:
+    root: ${SEC_WORKSPACE_ROOT:/data/workspace}
+    ttl-minutes: ${SEC_WORKSPACE_TTL:30}
+  console:
+    session-ttl-minutes: ${SEC_CONSOLE_SESSION_TTL:120}
+    admin-username: ${SEC_CONSOLE_ADMIN_USER:admin}
+    admin-password: ${SEC_CONSOLE_ADMIN_PASSWORD:}
+
+logging:
+  level:
+    com.mileworks.security: WARN

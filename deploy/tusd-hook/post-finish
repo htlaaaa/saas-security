@@ -1,0 +1,28 @@
+#!/bin/sh
+# tusd post-finish：调用 Security Server 加密；成功后删除明文，失败保留供重试。
+set -eu
+HOOK_JSON=$(cat)
+UPLOAD_ID=$(printf '%s' "$HOOK_JSON" | sed -n 's/.*"ID"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+[ -n "$UPLOAD_ID" ] || exit 1
+
+UPLOAD_DIR="${TUSD_UPLOAD_DIR:-/srv/tusd-data}"
+FILE="$UPLOAD_DIR/$UPLOAD_ID"
+[ -f "$FILE" ] || exit 1
+
+FILE_ID="$UPLOAD_ID"
+INFO="$UPLOAD_DIR/$UPLOAD_ID.info"
+if [ -f "$INFO" ]; then
+  V=$(sed -n 's/.*fileId[[:space:]]*[,:]\{0,2\}[[:space:]]*"\([^"]*\)".*/\1/p' "$INFO" 2>/dev/null || true)
+  [ -n "$V" ] && FILE_ID="$V"
+fi
+
+if java -cp /opt/plmsec/hook com.mileworks.tusdhook.HookUpload "$FILE" "$FILE_ID" \
+      > /tmp/plmsec-hook.log 2>&1; then
+  rm -f "$FILE" "$INFO"
+  echo "encrypted and cleaned: $FILE_ID"
+  exit 0
+else
+  echo "encrypt failed (tus will keep plaintext for retry): $FILE_ID" >&2
+  cat /tmp/plmsec-hook.log >&2 || true
+  exit 1
+fi

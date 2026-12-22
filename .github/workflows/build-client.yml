@@ -1,0 +1,126 @@
+name: Build Windows Client
+
+# B1 决策：CI 构建方案。本地不安装 VS2022 Build Tools（6-8GB），
+# 使用 GitHub Actions 的 windows-latest runner（自带 MSVC 工具链 + WebView2）。
+#
+# 客户端前端为纯静态页面（client/ui，无 npm 构建），因此不需要 Node 步骤，
+# 直接 cargo tauri build 生成 MSI + NSIS 安装包。
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '客户端版本号'
+        required: true
+        default: '1.0.0'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust (MSVC target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Verify MSVC toolchain
+        run: |
+          rustc -vV
+          cargo -V
+          where cl.exe
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+
+      - name: Test TRD1 crypto engine
+        working-directory: client
+        run: cargo test -p plmsec-crypto
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build Tauri (MSI + NSIS)
+        working-directory: client/src-tauri
+        run: cargo tauri build --bundles msi,nsis
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          $out = "artifacts"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Get-ChildItem -Recurse -Filter "*.msi" -Path "client/src-tauri/target/release/bundle" | Copy-Item -Destination $out
+          Get-ChildItem -Recurse -Filter "*-setup.exe" -Path "client/src-tauri/target/release/bundle" | Copy-Item -Destination $out
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $rows = Get-ChildItem artifacts | Where-Object { $_.Extension -in '.msi', '.exe' } | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          }
+          $rows | Set-Content artifacts/SHA256SUMS.txt -Encoding utf8
+          Get-Content artifacts/SHA256SUMS.txt
+
+      - name: Save build record
+        shell: pwsh
+        run: |
+          @{
+            version      = "${{ github.ref_name }}"
+            commit       = "${{ github.sha }}"
+            builtAt      = (Get-Date -AsUTC).ToString("o")
+            runner       = "windows-latest (MSVC)"
+            rustc        = (rustc -V)
+            checksumFile = "SHA256SUMS.txt"
+          } | ConvertTo-Json | Set-Content artifacts/BUILD-INFO.json -Encoding utf8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plm-security-client-windows
+          path: artifacts/*
+          retention-days: 90
+
+  verify:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plm-security-client-windows
+          path: artifacts
+
+      - name: Verify checksums
+        shell: pwsh
+        run: |
+          Get-Content artifacts/SHA256SUMS.txt | ForEach-Object {
+            $parts = $_ -split '\s+', 2
+            if ($parts.Count -eq 2) {
+              $actual = (Get-FileHash (Join-Path artifacts $parts[1]) -Algorithm SHA256).Hash.ToLower()
+              if ($actual -ne $parts[0].ToLower()) { throw "SHA-256 mismatch: $($parts[1])" }
+              Write-Host "OK $($parts[1])"
+            }
+          }
+
+      - name: Silent install and launch check
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem artifacts -Filter "*.msi" | Select-Object -First 1
+          if ($null -eq $msi) { throw "MSI not found" }
+          Start-Process msiexec.exe -ArgumentList "/i `"$($msi.FullName)`" /qn /norestart" -Wait
+          $exe = Get-ChildItem "C:\Program Files" -Recurse -Filter "PLM Security Client.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -eq $exe) { throw "Installed client executable not found" }
+          Write-Host "Installed: $($exe.FullName)"
+          # 干净环境启动验证：进程能起来（不阻塞 CI）
+          $p = Start-Process $exe.FullName -PassThru
+          Start-Sleep -Seconds 8
+          if ($p.HasExited) { throw "Client exited immediately" }
+          Stop-Process $p.Id -Force
+          Write-Host "Client launched successfully"

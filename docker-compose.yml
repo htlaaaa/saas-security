@@ -1,0 +1,171 @@
+# ============================================================
+# File Security Platform · 一键启动编排
+#
+#   1. 首次使用：复制 .env.example 为 .env 并按需修改密码
+#   2. 构建并启动：
+#        mvn -DskipTests package
+#        docker compose up -d --build
+#   3. 打开控制台：http://localhost:18090/
+#
+# 编排内容：PostgreSQL（元数据） + Redis（会话/缓存） + OpenBao（KEK/Transit）
+#          + MinIO（密文对象存储） + openbao-init（自动 init / unseal / AppRole）
+#          + Security Server
+# Root Token 不写入本文件，也不进入服务端环境变量；由 openbao-init 生成在
+# 共享卷 bao-bootstrap 中（600），服务端只读取 AppRole 的 role_id/secret_id。
+# ============================================================
+name: file-security-platform
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: fsp-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${SEC_DB_NAME:-plm_security}
+      POSTGRES_USER: ${SEC_DB_USER:-plmsec}
+      POSTGRES_PASSWORD: ${SEC_DB_PASSWORD:-plmsec_dev_pwd}
+      TZ: Asia/Shanghai
+    ports:
+      - "${SEC_PG_PORT:-15433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${SEC_DB_USER:-plmsec} -d ${SEC_DB_NAME:-plm_security}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [fsp-net]
+
+  redis:
+    image: redis:8-alpine
+    container_name: fsp-redis
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${SEC_REDIS_PASSWORD:-plmsec_redis_dev}"]
+    ports:
+      - "${SEC_REDIS_PORT_HOST:-16380}:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${SEC_REDIS_PASSWORD:-plmsec_redis_dev} ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    networks: [fsp-net]
+
+  # 密文对象存储（V1 默认后端）；bucket 由服务端首次连接时自动创建
+  minio:
+    # 可用 SEC_MINIO_IMAGE 替换为 minio/minio:latest 或 quay.io/minio/minio:latest
+    image: ${SEC_MINIO_IMAGE:-soldevelo/minio:latest}
+    container_name: fsp-minio
+    restart: unless-stopped
+    user: "0:0"
+    entrypoint: ["/opt/bitnami/minio/bin/minio"]
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${SEC_MINIO_AK:-plmsec_svc}
+      MINIO_ROOT_PASSWORD: ${SEC_MINIO_SK:-plmsec_svc_pwd_2026}
+      TZ: Asia/Shanghai
+    ports:
+      - "${SEC_MINIO_PORT:-19000}:9000"
+      - "${SEC_MINIO_CONSOLE_PORT:-19001}:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    networks: [fsp-net]
+
+  openbao:
+    image: quay.io/openbao/openbao:2.7.3
+    container_name: fsp-openbao
+    restart: unless-stopped
+    command: ["server", "-config=/openbao/config/config.hcl"]
+    cap_add: [IPC_LOCK]
+    ports:
+      - "${SEC_OPENBAO_PORT:-18210}:8200"
+    volumes:
+      - ./deploy/openbao/config.docker.hcl:/openbao/config/config.hcl:ro
+      - baodata:/openbao/file
+    networks: [fsp-net]
+
+  # 一次性任务：初始化 → 解封 → 启用 transit → 写策略 → 建 AppRole → 输出凭证
+  openbao-init:
+    image: quay.io/openbao/openbao:2.7.3
+    container_name: fsp-openbao-init
+    restart: "no"
+    # 需要写入共享卷并调整凭证文件属主，因此以 root 运行；服务端仍以非 root 运行
+    user: "0:0"
+    depends_on:
+      - openbao
+    entrypoint: ["/bin/sh", "/scripts/init.sh"]
+    environment:
+      BAO_ADDR: http://openbao:8200
+      SEC_BAO_REVOKE_ROOT: ${SEC_BAO_REVOKE_ROOT:-0}
+      OPENBAO_UI_USER: ${SEC_OPENBAO_UI_USER:-admin}
+      OPENBAO_UI_PASSWORD: ${SEC_OPENBAO_UI_PASSWORD:-openbao_admin_2026}
+    volumes:
+      - ./deploy/openbao/init.sh:/scripts/init.sh:ro
+      - ./deploy/openbao/plmsec-server-policy.hcl:/scripts/server-policy.hcl:ro
+      - ./deploy/openbao/plmsec-viewer-policy.hcl:/scripts/viewer-policy.hcl:ro
+      - bao-bootstrap:/bootstrap
+    networks: [fsp-net]
+
+  security-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fsp-server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      openbao-init:
+        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
+    environment:
+      SEC_PROFILE: ${SEC_PROFILE:-prod}
+      SEC_SERVER_PORT: 18090
+      SEC_DB_URL: jdbc:postgresql://postgres:5432/${SEC_DB_NAME:-plm_security}
+      SEC_DB_USER: ${SEC_DB_USER:-plmsec}
+      SEC_DB_PASSWORD: ${SEC_DB_PASSWORD:-plmsec_dev_pwd}
+      SEC_REDIS_HOST: redis
+      SEC_REDIS_PORT: 6379
+      SEC_REDIS_PASSWORD: ${SEC_REDIS_PASSWORD:-plmsec_redis_dev}
+      SEC_STORAGE_TYPE: ${SEC_STORAGE_TYPE:-s3}
+      SEC_STORAGE_ROOT: /data/cipher
+      SEC_MINIO_ENDPOINT: http://minio:9000
+      SEC_MINIO_AK: ${SEC_MINIO_AK:-plmsec_svc}
+      SEC_MINIO_SK: ${SEC_MINIO_SK:-plmsec_svc_pwd_2026}
+      SEC_MINIO_BUCKET: ${SEC_MINIO_BUCKET:-file-security-cipher}
+      SEC_OPENBAO_ADDR: http://openbao:8200
+      SEC_OPENBAO_MOUNT: transit
+      SEC_OPENBAO_KEY_PREFIX: plm-kek
+      SEC_WORKSPACE_ROOT: /data/workspace
+      SEC_CONSOLE_SESSION_TTL: ${SEC_CONSOLE_SESSION_TTL:-120}
+      SEC_CONSOLE_ADMIN_USER: ${SEC_CONSOLE_ADMIN_USER:-admin}
+      SEC_CONSOLE_ADMIN_PASSWORD: ${SEC_CONSOLE_ADMIN_PASSWORD:-admin12345}
+      SEC_AUTH_DEV_MODE: ${SEC_AUTH_DEV_MODE:-false}
+      TZ: Asia/Shanghai
+    volumes:
+      - cipher:/data/cipher
+      - workspace:/data/workspace
+      # openbao-init 生成的 AppRole 凭证，只读挂载
+      - bao-bootstrap:/bootstrap:ro
+    ports:
+      - "${SEC_HTTP_PORT:-18090}:18090"
+    networks: [fsp-net]
+
+networks:
+  fsp-net:
+    driver: bridge
+
+volumes:
+  pgdata:
+  baodata:
+  bao-bootstrap:
+  miniodata:
+  cipher:
+  workspace:

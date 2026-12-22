@@ -1,0 +1,50 @@
+spring:
+  datasource:
+    driver-class-name: org.postgresql.Driver
+    url: ${SEC_DB_URL:jdbc:postgresql://localhost:15432/plm_security}
+    username: ${SEC_DB_USER:plmsec}
+    password: ${SEC_DB_PASSWORD:plmsec_dev_pwd}
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+  data:
+    redis:
+      host: ${SEC_REDIS_HOST:localhost}
+      port: ${SEC_REDIS_PORT:16379}
+      password: ${SEC_REDIS_PASSWORD:plmsec_redis_dev}
+      timeout: 5s
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+    clean-disabled: true
+
+security:
+  storage:
+    # local = 本地磁盘密文存储（Demo 默认）；s3 = MinIO
+    type: ${SEC_STORAGE_TYPE:local}
+    root: ${SEC_STORAGE_ROOT:./data/cipher}
+    endpoint: ${SEC_MINIO_ENDPOINT:http://localhost:19000}
+    access-key: ${SEC_MINIO_AK:plmsec_svc}
+    secret-key: ${SEC_MINIO_SK:plmsec_svc_pwd_2026}
+    bucket: ${SEC_STORAGE_BUCKET:local-cipher}
+  kms:
+    address: ${SEC_OPENBAO_ADDR:http://localhost:18200}
+    mount: ${SEC_OPENBAO_MOUNT:transit}
+    key-prefix: ${SEC_OPENBAO_KEY_PREFIX:plm-kek}
+    # 开发模式 Root Token 不得写入源码，由 scripts/openbao-init.ps1 生成并存入 .secrets/
+    dev-token: ${SEC_OPENBAO_DEV_TOKEN:}
+    role-id: ${SEC_OPENBAO_ROLE_ID:}
+    secret-id: ${SEC_OPENBAO_SECRET_ID:}
+  auth:
+    dev-mode: true
+    # tusd post-finish 服务间调用凭证（生产由环境变量注入）
+    hook-token: ${SEC_HOOK_TOKEN:plmsec_hook_dev}
+  workspace:
+    # OnlyOffice 受控明文工作区（阶段五启用）
+    root: ${SEC_WORKSPACE_ROOT:./data/workspace}
+    ttl-minutes: ${SEC_WORKSPACE_TTL:30}
+  console:
+    session-ttl-minutes: ${SEC_CONSOLE_SESSION_TTL:480}
+    admin-username: ${SEC_CONSOLE_ADMIN_USER:admin}
+    admin-password: ${SEC_CONSOLE_ADMIN_PASSWORD:}

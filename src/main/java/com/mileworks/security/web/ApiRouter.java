@@ -17,11 +17,14 @@ public class ApiRouter {
     private final SecurityHandler h;
     private final AdminHandler admin;
     private final ClientChannelHandler client;
+    private final KeyHandler keys;
 
-    public ApiRouter(SecurityHandler h, AdminHandler admin, ClientChannelHandler client) {
+    public ApiRouter(SecurityHandler h, AdminHandler admin, ClientChannelHandler client,
+                     KeyHandler keys) {
         this.h = h;
         this.admin = admin;
         this.client = client;
+        this.keys = keys;
     }
 
     @Bean
@@ -49,6 +52,7 @@ public class ApiRouter {
             .andNest(RequestPredicates.path("/files"),
                     RouterFunctions.route(GET("/{id}"), h::getFile)
                             .andRoute(GET("/{id}/download"), h::download)
+                            .andRoute(POST("/{id}/sharing"), h::shareFile)
                             .andRoute(POST("/{id}/decrypt"), h::decrypt)
                             .andRoute(GET("/{id}/wrapped-dek"), h::wrappedDek)
                             .andNest(RequestPredicates.path("/{fid}/authorizations"),
@@ -61,6 +65,25 @@ public class ApiRouter {
             .andRoute(POST("/grants/request"), h::grantRequest)
             .andRoute(POST("/grants/exchange"), h::grantExchange)
             .andRoute(POST("/client-events"), h::clientEvent)
+
+            // 模式二：用户公钥、企业共享 KEK 与密钥包、私钥口令备份
+            .andRoute(POST("/plm/requests"), keys::plmRequest)
+            .andRoute(GET("/keys/deliveries/{id}/cipher"), keys::plmCipher)
+            .andRoute(GET("/keys/me"), keys::me)
+            .andRoute(POST("/keys/deliveries/{id}"), keys::deliver)
+            .andRoute(POST("/keys/devices/join"), keys::join)
+            .andRoute(POST("/keys/devices/decide"), keys::decide)
+            .andRoute(GET("/keys/devices/recipients"), keys::recipients)
+            .andRoute(POST("/keys/me"), keys::registerMe)
+            .andRoute(GET("/keys/me/backup"), keys::getBackup)
+            .andRoute(POST("/keys/me/backup"), keys::putBackup)
+            .andRoute(GET("/keys/members"), keys::members)
+            .andRoute(POST("/keys/shared/activate"), keys::activate)
+            .andRoute(POST("/keys/shared"), keys::createShared)
+            .andRoute(POST("/keys/shared/envelopes"), keys::grantEnvelope)
+            .andNest(RequestPredicates.path("/keys/shared/envelopes"),
+                    RouterFunctions.route(POST("/{userId}/revoke"), keys::revokeEnvelope)
+            )
 
             // 客户端通道：KEK 元数据（只收发元数据）与在线状态
             .andRoute(POST("/client-keks"), client::registerKek)

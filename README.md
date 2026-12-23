@@ -1,7 +1,11 @@
 # File Security Platform（Security Platform V1）
 
+**[安全助手 1.3.0 · 首次使用、设备确认与本地加解密](docs/QUICKSTART.md)**
+
+下文中的平台上传与托管流程适用于原平台文件。
+
 独立的企业文件加密与密钥管理平台：AES-256-GCM 文件加密、租户独立 KEK、DEK Rewrap、租户隔离与操作审计。
-支持两种文件级加密模式：**平台托管**（服务端 KEK，服务端可解密）与**客户自管**（客户端 KEK，服务端取明文须客户端授权）。
+支持三种文件级加密模式：**平台托管**（OpenBao KEK，服务端可解密）、**客户自管**（单机 KEK，服务端取明文须客户端授权）与**企业共享**（模式二：共享 KEK + 每成员密钥包，服务端不提供明文解密，换电脑可恢复）。
 
 ## 一键启动
 
@@ -100,9 +104,10 @@ powershell -ExecutionPolicy Bypass -File scripts\start-demo.ps1 -Build
 
 `client/` 是 Windows 桌面客户端（Tauri + Rust 核心库 + React UI）：
 
-- 上传：文件在本机用 AES-256-GCM 加密，DEK 由**本机 KEK** 包装后只上传密文（客户自管）。
-- 下载：按文件 `key_mode` 分派——托管文件由服务端解密给明文，自管文件取密文在本机解密。
-- 授权：服务端/控制台需要自管文件明文时，客户端在“授权中心”自动或人工批准。
-- 构建：`cd client/src-tauri && cargo build --release --features custom-protocol`（必须带该 feature 才会内嵌界面）。
-- 分发：`release/` 下有两个 NSIS 安装包——`PLM-Security-Client-Standard-Setup.exe`（约 3 MB，安装时联网装 WebView2）与 `PLM-Security-Client-Offline-Setup.exe`（约 289 MB，内嵌 WebView2 离线安装器），详见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) 第 12 节。
-- 限制：本机 KEK 绑定设备与 Windows 用户，自管文件只能在原设备解密；跨机器共享请用平台托管通道。
+[首次使用与换机说明](docs/QUICKSTART.md) · [加解密流程图](docs/ENCRYPTION-FLOWS.md)
+
+- 桌面端首页只在本机加解密。用户自行将 .plmenc 文件上传 PLM。
+- 企业自管在「企业与设备」启用。成员新电脑由管理员或本人旧电脑确认一次，日常解密无需上传人在线。
+- Windows 免安装版位于 `release/1.3.0/plm-security-client.exe`，两种模式共用一个客户端。转发请用 `release/1.3.0/plm-security-client-portable.zip`，解压后保留同目录的 DLL。目标电脑需要 WebView2 Runtime。
+- 从仓库根目录运行 `.\client\scripts\publish-portable.ps1`，详见[构建与升级](docs/DEPLOYMENT.md)。
+- 撤销无法收回已取得的密钥和文件。管理台取得自管明文需要管理员逐次批准，批准后平台中转明文。

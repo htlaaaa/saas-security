@@ -153,6 +153,15 @@ public class GrantService {
     /** 签发授权并交付 DEK */
     private GrantResult issue(SessionService.Session session, SecDevice device, SecFile file,
                               PublicKey pub, String nonce, long ts, String requestId) {
+        // 只有平台托管文件的 DEK 由服务端 KEK 包装，其余模式服务端无法解包
+        if (!"SERVER_MANAGED".equals(file.getKeyMode())) {
+            if ("SHARED_KEK".equals(file.getKeyMode())) {
+                throw Errors.biz(Errors.CONFLICT,
+                        "该文件由企业共享密钥加密，服务端没有 KEK，请通过已授权的客户端解密");
+            }
+            throw Errors.biz(Errors.CONFLICT,
+                    "该文件为客户自管密钥，服务端无法解包，请通过客户端反向授权解密");
+        }
         String grantId = Ids.next("g");
         LocalDateTime expire = LocalDateTime.now().plusSeconds(props.getAuth().getGrantTtlSeconds());
 

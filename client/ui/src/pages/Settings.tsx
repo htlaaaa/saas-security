@@ -105,27 +105,9 @@ export default function Settings({ state, onRefresh, onLogout }: Props) {
       </section>
 
       <section className="card">
-        <h2 className="card-title">密钥归属</h2>
-        <div className="kv">
-          <div>
-            <dt>本端上传</dt>
-            <dd>
-              <Badge tone="warn">客户自管（本机 KEK）</Badge>
-              <div className="muted small">
-                加密模式由文件使用的 KEK 决定：客户端上传恒用本机 KEK，平台托管文件由服务端 KEK 加解密。
-              </div>
-            </dd>
-          </div>
-          <div>
-            <dt>执行端</dt>
-            <dd>
-              <div className="muted small">
-                客户自管文件：上传前在本机加密，服务端取明文需经本机授权。
-                平台托管文件：由服务端加密与解密，本机只下载明文。
-              </div>
-            </dd>
-          </div>
-        </div>
+        <h2 className="card-title">文件保护</h2>
+        <Badge tone="info">{state.tenant_mode === "SERVER_MANAGED" ? "平台托管" : "客户自管"}</Badge>
+        <p className="muted small">新文件按企业配置自动加密，默认仅在当前企业内共享。历史文件保留原来的访问范围和加密方式。</p>
       </section>
 
       <section className="card">

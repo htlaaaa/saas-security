@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Alert, Badge, Empty, PageHeader, Spinner } from "../components/ui";
 import type { PageKey } from "../components/Sidebar";
 import { api, describeError } from "../services/api";
-import { formatSize, formatTime, kindText, keyModeText, resultText } from "../services/format";
+import { formatSize, formatTime, kindText, resultText } from "../services/format";
 import type { FileRow, Operation, StateInfo } from "../services/types";
 
 interface Props {
@@ -41,9 +41,12 @@ export default function Dashboard({ state, onRefresh, onNavigate }: Props) {
   return (
     <div className="page">
       <PageHeader
-        title="首页"
-        desc="当前账号、设备与服务端连接概览"
+        title="文件工作台"
+        desc={`${p.tenant_code} · ${p.username} · ${p.device_name || "本机"}`}
         actions={
+          <div className="row-actions">
+          <button className="btn primary" onClick={() => onNavigate("encrypt")}>加密上传</button>
+          <button className="btn ghost" onClick={() => onNavigate("files")}>查找文件</button>
           <button
             className="btn ghost"
             type="button"
@@ -55,16 +58,48 @@ export default function Dashboard({ state, onRefresh, onNavigate }: Props) {
           >
             {loading ? "刷新中…" : "刷新"}
           </button>
+          </div>
         }
       />
 
       {error ? <Alert tone="fail">{error}</Alert> : null}
 
+      {!!state.shared?.deliveries?.length && <section className="card work-strip">
+        <strong>管理台申请下载明文 · {state.shared.deliveries.length}</strong>
+        <button className="btn primary" onClick={() => onNavigate("teamkeys")}>查看申请</button>
+      </section>}
+      {!!state.shared?.requests?.length && <section className="card work-strip">
+        <strong>有 {state.shared.requests.length} 台设备申请加入</strong>
+        <button className="btn primary" onClick={() => onNavigate("teamkeys")}>核对申请</button>
+      </section>}
+      {state.tenant_mode !== "SERVER_MANAGED" && !state.shared?.enrolled && <section className="card work-strip">
+        <div><strong>本机尚未加入企业加密</strong>
+          <p className="muted small">请在已授权的电脑上确认，或请企业管理员处理。</p></div>
+        <button className="btn primary" onClick={() => onNavigate("teamkeys")}>查看进度</button>
+      </section>}
+      {state.tenant_mode === "SERVER_MANAGED" && state.shared?.role === "ADMIN" && <section className="card work-strip">
+        <div><strong>企业由平台托管</strong><p className="muted small">如需在员工电脑上完成加解密，可启用企业自管。</p></div>
+        <button className="btn ghost" onClick={() => onNavigate("teamkeys")}>管理保护方式</button>
+      </section>}
+
+      <section className="card work-strip">
+        <div>
+          <strong>当前企业 · {state.profile.tenant_code}</strong>
+          <p className="small muted">{state.tenant_mode === "SERVER_MANAGED"
+            ? "新文件默认企业内共享，其他企业不可访问。换电脑登录即可下载。"
+            : "新文件在本机加密，限本企业已开通加密服务的成员访问。"}</p>
+        </div>
+        <div className="row-actions">
+          {state.pending_approvals > 0 && <button className="btn ghost" onClick={() => onNavigate("authz")}>历史文件待审批 {state.pending_approvals} ›</button>}
+          {state.pending_uploads.length > 0 && <button className="btn ghost" onClick={() => onNavigate("encrypt")}>待重试 {state.pending_uploads.length} ›</button>}
+        </div>
+      </section>
+
       <section className="cards">
         <div className="card stat">
-          <span className="stat-label">文件总数</span>
+          <span className="stat-label">已加载文件</span>
           <strong className="stat-value">{files.length}</strong>
-          <span className="muted small">合计明文 {formatSize(totalSize)}</span>
+          <span className="muted small">{formatSize(totalSize)} · 最多 200 个</span>
         </div>
         <div className="card stat">
           <span className="stat-label">今日加密</span>
@@ -77,44 +112,10 @@ export default function Dashboard({ state, onRefresh, onNavigate }: Props) {
           <span className="muted small">累计成功 {state.stats.total_downloads}</span>
         </div>
         <div className="card stat">
-          <span className="stat-label">待处理</span>
-          <strong className="stat-value">{state.pending_approvals + state.pending_uploads.length}</strong>
-          <span className="muted small">
-            审批 {state.pending_approvals} · 待重试上传 {state.pending_uploads.length}
-          </span>
+          <span className="stat-label">企业共享文件</span>
+          <strong className="stat-value">{files.filter(f => f.tenant_shared).length}</strong>
+          <span className="muted small">当前已加载的文件中</span>
         </div>
-      </section>
-
-      <section className="card">
-        <h2 className="card-title">连接信息</h2>
-        <dl className="kv">
-          <div>
-            <dt>当前用户</dt>
-            <dd>
-              {p.username} <span className="muted">（{p.tenant_code}）</span>
-            </dd>
-          </div>
-          <div>
-            <dt>当前设备</dt>
-            <dd>
-              {p.device_name || "本机"} <span className="muted mono small">{p.device_id}</span>
-            </dd>
-          </div>
-          <div>
-            <dt>Security Server</dt>
-            <dd className="mono">{p.server_url}</dd>
-          </div>
-          <div>
-            <dt>密钥模式</dt>
-            <dd>
-              <Badge tone="info">{keyModeText(state.key_mode)}</Badge>
-            </dd>
-          </div>
-          <div>
-            <dt>设备私钥保护</dt>
-            <dd>{state.device_protected_by_os ? "Windows DPAPI" : "未启用系统保护"}</dd>
-          </div>
-        </dl>
       </section>
 
       <section className="card">
@@ -163,6 +164,36 @@ export default function Dashboard({ state, onRefresh, onNavigate }: Props) {
           </table>
         )}
       </section>
+      <details className="card connection-details">
+        <summary>账号、设备与连接详情</summary>
+        <dl className="kv">
+          <div>
+            <dt>当前用户</dt>
+            <dd>
+              {p.username} <span className="muted">（{p.tenant_code}）</span>
+            </dd>
+          </div>
+          <div>
+            <dt>当前设备</dt>
+            <dd>
+              {p.device_name || "本机"} <span className="muted mono small">{p.device_id}</span>
+            </dd>
+          </div>
+          <div>
+            <dt>Security Server</dt>
+            <dd className="mono">{p.server_url}</dd>
+          </div>
+          <div>
+            <dt>文件保护</dt>
+            <dd>{state.tenant_mode === "SERVER_MANAGED" ? "企业统一托管" : "客户自管"}</dd>
+          </div>
+          <div>
+            <dt>设备私钥保护</dt>
+            <dd>{state.device_protected_by_os ? "Windows DPAPI" : "未启用系统保护"}</dd>
+          </div>
+        </dl>
+      </details>
+
     </div>
   );
 }

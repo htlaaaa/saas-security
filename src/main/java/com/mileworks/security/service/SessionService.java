@@ -53,10 +53,6 @@ public class SessionService {
         s.setCreateTime(LocalDateTime.now());
         mapper.insert(s);
 
-        // Redis 缓存加速校验，TTL 与库一致
-        redis.opsForValue().set("sec:session:" + hash,
-                tenantId + "|" + userId + "|" + deviceId + "|" + sessionId,
-                Duration.ofMinutes(props.getAuth().getSessionTtlMinutes()));
         return new Session(token, sessionId, tenantId, userId, deviceId);
     }
 
@@ -64,31 +60,10 @@ public class SessionService {
     public Session require(String token) {
         if (token == null || token.isBlank()) throw Errors.biz(Errors.UNAUTHORIZED, "缺少会话令牌");
         String hash = sha256(token);
-        String cached = redis.opsForValue().get("sec:session:" + hash);
-        if (cached != null) {
-            String[] p = cached.split("\\|", 4);
-            if (p.length == 4) return new Session(token, p[3], p[0], p[1], p[2]);
-        }
-
-        SecSession s = mapper.selectOne(new LambdaQueryWrapper<SecSession>()
-                .eq(SecSession::getTokenHash, hash).eq(SecSession::getStatus, "ACTIVE"));
-        if (s == null || s.getExpireTime().isBefore(LocalDateTime.now())) {
-            throw Errors.biz(Errors.UNAUTHORIZED, "会话无效或已过期");
-        }
-        if ("DISABLED".equals(statusOfDevice(s.getDeviceId()))) {
-            revokeByDevice(s.getTenantId(), s.getDeviceId());
-            throw Errors.biz(Errors.DEVICE_DISABLED, "设备已禁用");
-        }
+        // 会话、账号、设备和租户一起校验，停用后不再沿用缓存中的旧身份。
+        SecSession s = mapper.activeSession(hash);
+        if (s == null) throw Errors.biz(Errors.UNAUTHORIZED, "登录已失效，请重新登录或联系管理员");
         return new Session(token, s.getSessionId(), s.getTenantId(), s.getUserId(), s.getDeviceId());
-    }
-
-    private String statusOfDevice(String deviceId) {
-        try {
-            String v = redis.opsForValue().get("sec:device:status:" + deviceId);
-            return v == null ? "ACTIVE" : v;
-        } catch (Exception e) {
-            return "ACTIVE";
-        }
     }
 
     /** 设备吊销：删除该设备所有会话的 Redis 缓存并置库状态 */

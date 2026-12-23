@@ -5,7 +5,7 @@ use plmsec_client::{
     clear_cache, Client, ConnectResult, KeyMode, Policy, Profile, Progress, ProgressSink,
 };
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 struct AppState {
     client: Mutex<Option<Client>>,
@@ -92,12 +92,14 @@ fn state_info(state: State<AppState>) -> Result<serde_json::Value, String> {
         out["pending_approvals"] = serde_json::json!(c.pending_approvals());
         out["pending_uploads"] = serde_json::json!(c.pending_uploads());
         out["stats"] = serde_json::json!(c.stats().unwrap_or_default());
-        // 租户模式由服务端下发，客户端只读
+        out["shared"] = serde_json::json!(c.shared_status().ok());
         out["key_mode"] = serde_json::json!(c.tenant_mode().as_str());
         out["tenant_mode"] = serde_json::json!(c.tenant_mode().as_str());
         out["pending_approvals"] = serde_json::json!(c.channel_status().pending.len());
         out["channel"] = serde_json::json!(c.channel_status());
         out["client_kek"] = serde_json::json!(c.client_kek_info().ok());
+        // 模式二状态（失败不影响界面启动）
+        out["identity_state"] = serde_json::json!(c.identity_state());
     }
     Ok(out)
 }
@@ -132,8 +134,11 @@ fn logout(state: State<AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn health(state: State<AppState>) -> Result<serde_json::Value, String> {
-    state.with_client(|c| c.health())
+fn health(state: State<AppState>, server: Option<String>) -> Result<serde_json::Value, String> {
+    match server {
+        Some(url) => plmsec_client::api::Api::new(&url).and_then(|api| api.health()).map_err(|e| e.to_string()),
+        None => state.with_client(|c| c.health()),
+    }
 }
 
 #[tauri::command]
@@ -156,7 +161,20 @@ fn file_detail(state: State<AppState>, file_id: String) -> Result<serde_json::Va
 
 /// 批量加密上传：逐个文件独立 DEK、独立进度事件。
 #[tauri::command]
-fn upload_files(
+async fn upload_files(
+    app: AppHandle,
+    task_id: String,
+    paths: Vec<String>,
+    project: String,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        upload_files_blocking(app.clone(), app.state::<AppState>(), task_id, paths, project)
+    })
+    .await
+    .map_err(|e| format!("上传任务中断: {e}"))?
+}
+
+fn upload_files_blocking(
     app: AppHandle,
     state: State<AppState>,
     task_id: String,
@@ -186,13 +204,15 @@ fn upload_files(
             continue;
         }
         let sink = progress_sink(app.clone(), task_id.clone(), name.clone());
-        let outcome = state.with_client(|c| c.upload_with_progress(&p, &project, &sink));
+        let (outcome, retry_id) = state.with_client(|c| {
+            Ok(c.upload_with_retry_id(&p, &project, &sink))
+        })?;
         match outcome {
             Ok(o) => results.push(serde_json::json!({
                 "path": path, "file": name, "ok": true, "outcome": o
             })),
             Err(e) => results.push(serde_json::json!({
-                "path": path, "file": name, "ok": false, "error": e
+                "path": path, "file": name, "ok": false, "error": e.to_string(), "retryId": retry_id
             })),
         }
     }
@@ -200,7 +220,19 @@ fn upload_files(
 }
 
 #[tauri::command]
-fn retry_upload(
+async fn retry_upload(
+    app: AppHandle,
+    task_id: String,
+    file_id: String,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        retry_upload_blocking(app.clone(), app.state::<AppState>(), task_id, file_id)
+    })
+    .await
+    .map_err(|e| format!("上传任务中断: {e}"))?
+}
+
+fn retry_upload_blocking(
     app: AppHandle,
     state: State<AppState>,
     task_id: String,
@@ -219,24 +251,53 @@ fn pending_uploads(state: State<AppState>) -> Result<serde_json::Value, String> 
 
 /// 下载并解密：返回 {status:"OK", ...} 或 {status:"PENDING", requestNo}
 #[tauri::command]
-fn download_file(
+fn set_file_sharing(state: State<AppState>, file_id: String, shared: bool) -> Result<(), String> {
+    state.with_client(|c| c.set_sharing(&file_id, shared))
+}
+
+#[tauri::command]
+async fn download_file(
     app: AppHandle,
-    state: State<AppState>,
     task_id: String,
     file_id: String,
     out_path: String,
+    request_approval: Option<bool>,
 ) -> Result<serde_json::Value, String> {
-    if out_path.trim().is_empty() {
-        return Err("请选择保存位置".into());
-    }
-    let sink = progress_sink(app, task_id, std::path::Path::new(&out_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&file_id)
-        .to_string());
-    let p = std::path::PathBuf::from(&out_path);
-    let result = state.with_client(|c| c.download_with_progress(&file_id, &p, &sink))?;
-    Ok(serde_json::to_value(result).unwrap_or_else(|_| serde_json::json!({ "status": "OK" })))
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if out_path.trim().is_empty() {
+            return Err("请选择保存位置".to_string());
+        }
+        let dest = std::path::PathBuf::from(&out_path);
+        let name = dest.file_name().and_then(|s| s.to_str()).unwrap_or(&file_id);
+        let sink = progress_sink(app.clone(), task_id, name.to_string());
+        // 拒绝、超时和校验失败时不触碰已有目标文件。
+        let folder = tempfile::Builder::new().prefix(".plm-")
+            .tempdir_in(dest.parent().ok_or("保存路径无效")?).map_err(|e| e.to_string())?;
+        let temp = folder.path().join(name);
+        let result = state.with_client(|c| {
+            if request_approval.unwrap_or(false) {
+                c.request_plain(&file_id, &temp, &sink)
+            } else {
+                c.download_with_progress(&file_id, &temp, &sink)
+            }
+        });
+        let mut result = match result {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(e);
+            }
+        };
+        if let plmsec_client::DownloadResult::Completed(ref mut outcome) = result {
+            if let Err(e) = std::fs::rename(&temp, &dest) {
+                let _ = std::fs::remove_file(&temp);
+                return Err(format!("无法保存文件: {e}"));
+            }
+            outcome.out_path = out_path;
+        }
+        serde_json::to_value(result).map_err(|e| e.to_string())
+    }).await.map_err(|e| format!("下载任务中断: {e}"))?
 }
 
 /// 只导出密文（.trd1），不触碰明文与 DEK。
@@ -424,6 +485,113 @@ fn key_mode_get(state: State<AppState>) -> Result<String, String> {
     Ok(state.with_client(|c| Ok(c.tenant_mode().as_str().to_string()))?)
 }
 
+// ==================== 模式二：企业共享 KEK ====================
+
+/// 当前账号的模式二状态：本机身份、服务端公钥、共享 KEK 与我的密钥包（不含任何密钥材料）。
+#[tauri::command]
+async fn portable_file(app: AppHandle, src: String, dest: String, decrypt: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let src = std::path::Path::new(&src);
+        let dest = std::path::Path::new(&dest);
+        if dest.exists() {
+            return Err("目标文件已存在，请另选文件名，原文件会保留。".into());
+        }
+        if !decrypt && !dest.extension().is_some_and(|v| v.eq_ignore_ascii_case("plmenc")) {
+            return Err("请将加密文件保存为 .plmenc 格式。".into());
+        }
+        let progress = progress_sink(app.clone(), "portable".into(), String::new());
+        let parent = dest.parent().ok_or("请选择保存目录")?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        app.state::<AppState>().with_client(|c| {
+            if decrypt {
+                c.open_with_progress(src, temp.as_file_mut(), &progress)
+            } else {
+                c.seal_with_progress(src, temp.as_file_mut(), &progress)
+            }
+        })?;
+        temp.as_file().sync_all().map_err(|e| e.to_string())?;
+        temp.persist_noclobber(dest).map_err(|e| e.to_string())?;
+        Ok(())
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn decide_plm(app: AppHandle, request_id: String, file_id: String, approve: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().with_client(|c| c.decide_plm(&request_id, &file_id, approve))
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn deliver_to_console(app: AppHandle, request_id: String, file_id: String, approve: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().with_client(|c| c.deliver_to_console(&request_id, &file_id, approve))
+    }).await.map_err(|e| format!("交付任务中断: {e}"))?
+}
+
+#[tauri::command]
+fn join_team_device(state: State<AppState>) -> Result<(), String> {
+    state.with_client(|c| c.join_team(true))
+}
+
+#[tauri::command]
+fn decide_team_device(state: State<AppState>, request_id: String, fingerprint: String, approve: bool) -> Result<(), String> {
+    state.with_client(|c| c.decide_device(&request_id, &fingerprint, approve))
+}
+
+#[tauri::command]
+fn shared_key_status(state: State<AppState>) -> Result<serde_json::Value, String> {
+    state.with_client(|c| c.shared_status())
+}
+
+/// 首次启用企业加密：生成共享 KEK 并为自己生成密钥包。
+#[tauri::command]
+fn shared_key_enable(state: State<AppState>) -> Result<serde_json::Value, String> {
+    state.with_client(|c| c.shared_enable())
+}
+
+#[tauri::command]
+fn shared_key_members(state: State<AppState>) -> Result<serde_json::Value, String> {
+    state.with_client(|c| c.shared_members())
+}
+
+/// 管理员为成员授权（用成员公钥加密共享 KEK）。
+#[tauri::command]
+fn shared_key_grant(state: State<AppState>, user_id: String) -> Result<serde_json::Value, String> {
+    state.with_client(|c| c.shared_grant(&user_id))
+}
+
+/// 撤销成员的密钥包（只影响后续获取）。
+#[tauri::command]
+fn shared_key_revoke(state: State<AppState>, user_id: String) -> Result<serde_json::Value, String> {
+    state.with_client(|c| c.shared_revoke(&user_id))
+}
+
+/// 轮换共享 KEK：新版本只用于新文件，历史文件仍用旧版本解密。
+#[tauri::command]
+fn shared_key_rotate(state: State<AppState>) -> Result<serde_json::Value, String> {
+    state.with_client(|c| c.shared_rotate())
+}
+
+/// 用独立口令备份本机私钥（服务端只保存密文）。
+#[tauri::command]
+fn identity_backup(state: State<AppState>, passphrase: String) -> Result<serde_json::Value, String> {
+    state.with_client(|c| c.identity_backup(&passphrase))
+}
+
+/// 换电脑后恢复原私钥（口令解锁服务端备份）。
+#[tauri::command]
+fn identity_restore(state: State<AppState>, passphrase: String) -> Result<serde_json::Value, String> {
+    state.with_client(|c| c.identity_restore(&passphrase))
+}
+
+/// 同步本机公钥与服务端登记状态（返回 MATCH / CREATED / MISMATCH）。
+#[tauri::command]
+fn identity_sync(state: State<AppState>) -> Result<serde_json::Value, String> {
+    let state_value = state.with_client(|c| c.sync_identity())?;
+    Ok(serde_json::json!({ "state": state_value }))
+}
+
 #[tauri::command]
 fn sha256_of_file(path: String) -> Result<String, String> {
     plmsec_client::sha256_of(std::path::Path::new(&path)).map_err(|e| e.to_string())
@@ -462,6 +630,7 @@ fn main() {
             upload_files,
             retry_upload,
             pending_uploads,
+            set_file_sharing,
             download_file,
             download_cipher,
             exchange_grant,
@@ -489,7 +658,21 @@ fn main() {
             auth_decide,
             policy_get,
             policy_set,
-            key_mode_get
+            key_mode_get,
+            portable_file,
+            decide_plm,
+            deliver_to_console,
+            join_team_device,
+            decide_team_device,
+            shared_key_status,
+            shared_key_enable,
+            shared_key_members,
+            shared_key_grant,
+            shared_key_revoke,
+            shared_key_rotate,
+            identity_backup,
+            identity_restore,
+            identity_sync
         ])
         .run(tauri::generate_context!())
         .expect("客户端启动失败");

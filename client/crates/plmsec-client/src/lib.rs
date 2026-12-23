@@ -17,6 +17,7 @@ pub mod dpapi;
 pub mod error;
 pub mod keyprovider;
 pub mod keys;
+pub mod shared_key;
 pub mod store;
 
 pub use client::{
@@ -33,4 +34,5 @@ pub use keyprovider::{
     PlatformKeyProvider, SecretDek, WrappedKey,
 };
 pub use keys::{KeyAgent, Vault, VaultEntry, WrappedDek};
+pub use shared_key::{SharedKeyProvider, UserIdentity};
 pub use store::{Operation, OperationStats, Store};

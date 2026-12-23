@@ -1,27 +1,14 @@
-//! 端到端验收：租户级密钥模式自动分流。
-//!
-//! 覆盖的接口分流（与设计表一致）：
-//!
-//! | 业务接口 | 托管模式 | 自管模式 |
-//! |---|---|---|
-//! | 上传文件 | `/files/upload`（服务端加密） | `/files/upload-cipher`（客户端加密） |
-//! | 下载密文 | 仅运维角色 | 客户端使用 |
-//! | 下载明文 | `/files/{id}/decrypt` 服务端自动解密 | 需客户端反向授权 |
-//!
-//! 需要真实运行中的 Security Server（自管模式必须走 WebSocket 反向授权，
-//! 因此不能用纯 HTTP 模拟）。运行方式：
-//!
-//! ```text
-//! PLMSEC_E2E_BASE=http://localhost:18090 cargo test -p plmsec-client --test e2e_modes -- --test-threads=1
-//! ```
-//!
-//! 未设置 `PLMSEC_E2E_BASE` 时自动跳过，保证离线环境 `cargo test` 仍然通过。
-//! 测试只使用临时目录作为 PLMSEC_HOME，不会污染真实用户数据。
-
+//! 在隔离测试租户下验证模式二（企业共享 KEK）与平台托管的边界。
+//! 设置 PLMSEC_E2E_BASE 后以 --test-threads=1 执行，需已存在 alice / bob 测试账号。
+//! 未配置服务时跳过网络测试。
 use plmsec_client::{now_ms, Client, Policy};
 use serde_json::json;
 
 const TENANT: &str = "tenant-A";
+const ALICE_PASS: &str = "alice-pass-12345";
+const BOB_PASS: &str = "bob-pass-12345";
+/// 私钥备份口令：独立于平台登录密码，用于验证换电脑恢复
+const BACKUP_PASS: &str = "E2E-UserKey-Backup-2026";
 
 struct Harness {
     base: String,
@@ -29,13 +16,13 @@ struct Harness {
 }
 
 impl Harness {
-    /// 用一个全新设备注册第二个会话（模拟「服务端/PLM 侧」调用方）。
-    fn new_caller(base: &str) -> Self {
+    /// 用一个全新设备注册会话（模拟「服务端/PLM 侧」调用方）。
+    fn member(base: &str, username: &str, password: &str) -> Self {
         let (_, pub_b64) = rsa_keypair();
         let body = json!({
             "tenantCode": TENANT,
-            "username": "alice",
-            "password": "alice-pass-123",
+            "username": username,
+            "password": password,
             "deviceName": format!("e2e-caller-{}", now_ms()),
             "osInfo": "windows",
             "appVersion": "e2e",
@@ -55,15 +42,13 @@ impl Harness {
         Self { base: base.to_string(), token }
     }
 
-    /// 调用服务端解密接口，返回 (HTTP 状态, 明文或错误体)
     fn decrypt(&self, file_id: &str, query: &str) -> (u16, Vec<u8>) {
         let resp = reqwest::blocking::Client::new()
             .post(format!("{}/api/v1/files/{file_id}/decrypt?{query}", self.base))
             .header("Authorization", format!("Bearer {}", self.token))
             .send()
             .expect("解密请求失败");
-        let status = resp.status().as_u16();
-        (status, resp.bytes().expect("读取响应失败").to_vec())
+        (resp.status().as_u16(), resp.bytes().expect("读取响应失败").to_vec())
     }
 
     fn get_status(&self, path: &str) -> u16 {
@@ -72,22 +57,6 @@ impl Harness {
             .header("Authorization", format!("Bearer {}", self.token))
             .send()
             .expect("GET 请求失败")
-            .status()
-            .as_u16()
-    }
-
-    /// 原始上传请求：用于验证服务端按租户模式拒绝错误通道
-    fn upload(&self, path: &str, headers: &[(&str, &str)], body: &[u8]) -> u16 {
-        let mut b = reqwest::blocking::Client::new()
-            .post(format!("{}{path}", self.base))
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header("Content-Type", "application/octet-stream");
-        for (k, v) in headers {
-            b = b.header(*k, *v);
-        }
-        b.body(body.to_vec())
-            .send()
-            .expect("上传请求失败")
             .status()
             .as_u16()
     }
@@ -105,203 +74,326 @@ fn rsa_keypair() -> (Vec<u8>, String) {
     )
 }
 
-fn wait_pending(client: &Client, file_id: &str, seconds: u64) -> Option<String> {
-    for _ in 0..seconds * 10 {
-        let st = client.channel_status();
-        if let Some(p) = st.pending.iter().find(|p| p.file_id == file_id) {
-            return Some(p.request_id.clone());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    None
-}
-
-fn wait_online(client: &Client, seconds: u64) -> bool {
-    for _ in 0..seconds * 4 {
-        if client.channel_status().connected {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
-    false
-}
-
-fn connect(base: &str) -> Client {
-    let (client, info) = Client::connect(base, TENANT, "alice", "alice-pass-123", "e2e-client")
-        .expect("客户端连接失败");
-    assert!(wait_online(&client, 20), "客户端长连接未建立");
-    // 客户端持有本机 KEK，恒按客户自管处理
-    assert_eq!(info.key_mode, "CLIENT_MANAGED");
+fn connect(base: &str, user: &str, password: &str, device: &str) -> Client {
+    let (client, info) = Client::connect(base, TENANT, user, password, device)
+        .unwrap_or_else(|e| panic!("客户端连接失败 {user}: {e}"));
+    assert!(matches!(info.key_mode.as_str(), "SERVER_MANAGED" | "SHARED_KEK"));
     client
 }
 
 #[test]
-fn e2e_tenant_mode_dispatch() {
+fn e2e_shared_kek_mode() {
     let Ok(base) = std::env::var("PLMSEC_E2E_BASE") else {
         eprintln!("未设置 PLMSEC_E2E_BASE，跳过端到端测试");
         return;
     };
 
-    // 独立的数据根目录，避免影响真实用户客户端数据
     let home = std::env::temp_dir().join(format!("plmsec-e2e-{}", now_ms()));
     std::fs::create_dir_all(&home).expect("创建临时目录失败");
     std::env::set_var("PLMSEC_HOME", &home);
 
-    let plain = "端到端测试：租户模式决定执行端\n".repeat(3);
+    let plain = "模式二端到端：企业共享密钥 + 每成员密钥包\n".repeat(3);
     let src = home.join("plain.txt");
     std::fs::write(&src, plain.as_bytes()).expect("写入明文失败");
     let out = home.join("download.txt");
-
-    let caller = Harness::new_caller(&base);
     let sink: plmsec_client::ProgressSink = std::sync::Arc::new(|_| {});
 
-    // ==================== 阶段一：平台托管（服务端 KEK） ====================
-    let client = connect(&base);
+    // ==================== 启用企业加密 ====================
+    let client = connect(&base, "alice", ALICE_PASS, "e2e-alice-pc1");
+    let first = client.client_kek_info().unwrap().kek_id;
+    let original = std::fs::read_dir(&home).unwrap().flatten()
+        .map(|entry| entry.path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("clientkek-")).unwrap();
+    let hosted = client.upload_with_progress(&src, "P-DEFAULT", &sink).unwrap();
+    assert_eq!(hosted.key_mode, "SERVER_MANAGED");
+    let local = client.upload_local_with_retry_id(&src, "P-DEFAULT", &sink).0.unwrap();
+    assert_eq!(local.key_mode, "CLIENT_MANAGED");
+    client.download_with_progress(&local.file_id, &out, &sink).unwrap();
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), plain);
+    // 幂等：已启用时返回 ALREADY_ENROLLED / 或提示等待授权
+    assert!(client.shared_enable().is_err(), "管理员未备份时不能启用");
+    client.identity_backup(BACKUP_PASS).unwrap();
+    client.shared_enable().expect("启用失败");
+    let status = client.shared_status().expect("读取共享密钥状态失败");
+    assert_eq!(status["identityState"], "MATCH", "本机私钥必须与服务端公钥一致");
+    assert_eq!(status["enrolled"], true, "启用后应当持有自己的密钥包");
 
-    // 平台托管通道：明文直达服务端，由服务端 OpenBao KEK 加密（PLM Web 走这条）
-    let sm_file_id = format!("F-e2e-sm-{}", now_ms());
-    assert_eq!(
-        caller.upload(
-            "/api/v1/files/upload",
-            &[
-                ("X-Tenant-Id", TENANT),
-                ("X-File-Id", sm_file_id.as_str()),
-                ("X-File-Name", "server-managed.txt"),
-            ],
-            plain.as_bytes(),
-        ),
-        200,
-        "平台托管明文上传失败"
-    );
+    let package = home.join("plain.txt.plmenc");
+    client.seal_portable(&src, &mut std::fs::File::create(&package).unwrap()).unwrap();
+    client.open_portable(&package, &mut std::fs::File::create(&out).unwrap()).unwrap();
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), plain);
+    // 超过旧版 63 MiB 内存限制，分块处理并验证完整性、错误清理。
+    let large = home.join("large.dat");
+    let sealed = home.join("large.dat.plmenc");
+    std::fs::File::create(&large).unwrap().set_len(64 * 1024 * 1024 + 7).unwrap();
+    client.seal_portable(&large, &mut std::fs::File::create(&sealed).unwrap()).unwrap();
+    client.open_portable(&sealed, &mut std::fs::File::create(&out).unwrap()).unwrap();
+    assert_eq!(plmsec_crypto::hash_file(&large).unwrap(), plmsec_crypto::hash_file(&out).unwrap());
+    std::fs::OpenOptions::new().write(true).open(&sealed).unwrap().set_len(100000).unwrap();
+    assert!(client.open_portable(&sealed, &mut std::fs::File::create(&out).unwrap()).is_err());
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), 0);
 
-    // 托管模式密文下载仅限运维：普通用户被拒绝
-    assert_eq!(
-        caller.get_status(&format!("/api/v1/files/{}/download", sm_file_id)),
-        403,
-        "普通用户不应能下载托管模式密文"
-    );
-
-    // 托管模式下面向 PLM 的明文解密由服务端自动完成，无需客户端参与
-    let (status, body) = caller.decrypt(&sm_file_id, "opType=PREVIEW&requester=PLM");
-    assert_eq!(status, 200, "服务端托管解密失败: {}", String::from_utf8_lossy(&body));
-    assert_eq!(String::from_utf8_lossy(&body), plain, "服务端托管明文不一致");
-
-    // 客户端下载：直接拿到明文并校验摘要
-    let dl = client
-        .download_with_progress(&sm_file_id, &out, &sink)
-        .expect("平台托管下载失败");
-    let dl = match dl {
-        plmsec_client::DownloadResult::Completed(o) => o,
-        other => panic!("平台托管下载不应进入审批: {other:?}"),
-    };
-    assert!(dl.sha256_verified, "平台托管下载摘要校验失败");
-    assert_eq!(std::fs::read_to_string(&out).expect("读取明文失败"), plain);
-    drop(client);
-
-    // ==================== 阶段二：客户自管（客户端 KEK） ====================
-    let client = connect(&base);
-    assert_eq!(client.tenant_mode().as_str(), "CLIENT_MANAGED");
-
-
-    // 客户端本地加密上传
-    let cm = client
+    let mut changed = std::fs::read(&package).unwrap();
+    *changed.last_mut().unwrap() ^= 1;
+    let bad = home.join("changed.plmenc");
+    std::fs::write(&bad, changed).unwrap();
+    assert!(client.open_portable(&bad, &mut std::fs::File::create(&out).unwrap()).is_err());
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), 0);
+    if let Ok(secret) = std::env::var("PLMSEC_TEST_PLM") {
+        let url = format!("{base}/api/v1/plm/requests");
+        let no_auth = reqwest::blocking::Client::new().post(&url).send().unwrap();
+        assert_eq!(no_auth.status().as_u16(), 401);
+        for (purpose, approve) in [("PREVIEW", false), ("DOWNLOAD", true), ("PREVIEW", true)] {
+            let bytes = std::fs::read(&package).unwrap();
+            let request = reqwest::blocking::Client::new().post(&url).bearer_auth(&secret)
+                .header("X-Plm-User", "demo").header("X-Plm-Purpose", purpose)
+                .header("Content-Type", "application/octet-stream").body(bytes);
+            let response = std::thread::spawn(move || request.send().unwrap());
+            let mut pending = None;
+            for _ in 0..40 {
+                let view = client.shared_status().unwrap();
+                let item = &view["plmRequests"][0];
+                if item["id"].is_string() {
+                    pending = Some(item.clone());
+                    break;
+                }
+                if response.is_finished() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            let Some(item) = pending else { panic!("PLM 未送达 {:?}",response.join().unwrap().status()) };
+            assert_eq!(item["purpose"], purpose);
+            assert_eq!(item["fileName"], "plain.txt");
+            let id = item["id"].as_str().unwrap();
+            let file = item["fileId"].as_str().unwrap();
+            client.decide_plm(id, file, approve).unwrap();
+            let r = response.join().unwrap();
+            assert_eq!(r.status().as_u16(), if approve {200} else {403});
+            if approve { assert_eq!(r.bytes().unwrap().as_ref(), plain.as_bytes()); }
+            assert!(client.decide_plm(id, file, true).is_err());
+        }
+    }
+    // ==================== 上传 / 下载 ====================
+    let up = client
         .upload_with_progress(&src, "P-DEFAULT", &sink)
-        .expect("客户自管上传失败");
-    assert_eq!(cm.key_mode, "CLIENT_MANAGED");
-
-    // 客户端下载：密文 + 本机 KEK 解包
-    let dl = client
-        .download_with_progress(&cm.file_id, &out, &sink)
-        .expect("客户自管下载失败");
-    let dl = match dl {
+        .expect("企业共享上传失败");
+    assert_eq!(up.key_mode, "SHARED_KEK");
+    let dl = match client.download_with_progress(&up.file_id, &out, &sink).expect("下载失败") {
         plmsec_client::DownloadResult::Completed(o) => o,
-        other => panic!("客户自管下载不应进入审批: {other:?}"),
+        other => panic!("共享文件本地解密不应进入审批: {other:?}"),
     };
     assert!(dl.sha256_verified);
-    assert_eq!(std::fs::read_to_string(&out).expect("读取明文失败"), plain);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), plain);
 
-    // ---------- 反向授权：自动批准 ----------
-    let (status, body) = caller.decrypt(&cm.file_id, "opType=PREVIEW&requester=PLM&reason=e2e");
-    assert_eq!(
-        status, 200,
-        "客户端托管解密（自动批准）失败: {}",
+    if let Ok(token) = std::env::var("PLMSEC_TEST_CONSOLE") {
+        // 模拟旧版本已建企业密钥但仍由平台托管。管理员应复用原密钥完成启用。
+        let resp = reqwest::blocking::Client::new()
+            .post(format!("{base}/api/v1/console/tenants/{TENANT}/key-mode"))
+            .bearer_auth(&token).json(&json!({"keyMode":"SERVER_MANAGED"})).send().unwrap();
+        assert!(resp.status().is_success());
+        client.shared_enable().unwrap();
+        assert!(client.upload_server_managed(&src, "P-DEFAULT", &sink).is_err());
+        for approve in [false, true] {
+            let url = format!("{base}/api/v1/console/files/{}/download", up.file_id);
+            let auth = token.clone();
+            let download = std::thread::spawn(move || {
+                let r = reqwest::blocking::Client::new().get(url).bearer_auth(auth)
+                    .header("X-Tenant-Id", TENANT).send().unwrap();
+                (r.status().as_u16(), r.bytes().unwrap())
+            });
+            let mut request = String::new();
+            for _ in 0..40 {
+                let view = client.shared_status().unwrap();
+                if let Some(id) = view["deliveries"][0]["id"].as_str() {
+                    request = id.to_owned();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            assert!(!request.is_empty(), "管理台申请未到达");
+            client.deliver_to_console(&request, &up.file_id, approve).unwrap();
+            let (code, bytes) = download.join().unwrap();
+            if approve {
+                assert_eq!(code, 200);
+                assert_eq!(bytes.as_ref(), plain.as_bytes());
+            } else {
+                assert_eq!(code, 403);
+            }
+            assert!(client.deliver_to_console(&request, &up.file_id, true).is_err());
+        }
+    }
+
+    // ==================== 服务端无法解密 ====================
+    let caller = Harness::member(&base, "alice", ALICE_PASS);
+    let (code, body) = caller.decrypt(&up.file_id, "opType=PREVIEW&requester=PLM");
+    assert_eq!(code, 409, "服务端不应能解密企业共享文件");
+    assert!(
+        String::from_utf8_lossy(&body).contains("企业共享"),
+        "错误信息应说明企业共享密钥: {}",
         String::from_utf8_lossy(&body)
     );
-    assert_eq!(String::from_utf8_lossy(&body), plain, "客户端托管明文不一致");
+
+    // ==================== 未授权的成员：不可见、取不到密钥包 ====================
+    let bob = Harness::member(&base, "bob", BOB_PASS);
+    let meta = format!("/api/v1/files/{}", up.file_id);
+    let (code, content) = bob.decrypt(&hosted.file_id, "");
+    assert_eq!(code, 200, "同企业无需逐份共享");
+    assert_eq!(content, plain.as_bytes());
+    client.set_sharing(&hosted.file_id, false).unwrap();
+    assert_eq!(bob.decrypt(&hosted.file_id, "").0, 403);
+    assert_eq!(bob.get_status(&meta), 200, "同企业新文件默认可见");
+    client.set_sharing(&up.file_id, false).unwrap();
+    assert_eq!(bob.get_status(&meta), 403, "停止共享应当生效");
+    client.set_sharing(&up.file_id, true).expect("开启企业共享失败");
+    assert_eq!(bob.get_status(&meta), 200, "共享后文件应可见");
+    assert_eq!(bob.get_status(&format!("{meta}/wrapped-dek")), 403, "无密钥包不得取 DEK");
+
+    // 未登记用户公钥的成员无法被授权（必须先在客户端登录一次）
+    let bob_id = client
+        .shared_members()
+        .expect("读取成员失败")
+        .get("records")
+        .and_then(|v| v.as_array())
+        .and_then(|rows| {
+            rows.iter()
+                .find(|m| m.get("username").and_then(|u| u.as_str()) == Some("bob"))
+                .and_then(|m| m.get("userId").and_then(|u| u.as_str()).map(str::to_string))
+        })
+        .expect("成员列表缺少 bob");
     assert!(
-        client
-            .channel_status()
-            .recent
-            .iter()
-            .any(|h| h.result == "AUTO_APPROVED"),
-        "未记录自动批准行为"
+        client.shared_grant(&bob_id).is_err(),
+        "未登记公钥的成员不应被授权"
     );
 
-    // ---------- 未知来源：策略直接拒绝 ----------
-    let (status, body) = caller.decrypt(&cm.file_id, "opType=PREVIEW&requester=UNKNOWN");
-    assert_eq!(status, 403, "未知来源应被拒绝: {}", String::from_utf8_lossy(&body));
-
-    // ---------- 人工审批：批准 ----------
-    let mut policy = client.policy();
-    policy.auto_ops.clear();
-    policy.manual_ops = vec!["PREVIEW".to_string()];
-    client.set_policy(policy).expect("写入人工审批策略失败");
-
-    let caller_manual = Harness::new_caller(&base);
-    let file_for_manual = cm.file_id.clone();
-    let approve = std::thread::spawn(move || {
-        caller_manual.decrypt(&file_for_manual, "opType=PREVIEW&requester=PLM&reason=manual")
-    });
-    let rid = wait_pending(&client, &cm.file_id, 15).expect("未收到人工审批申请");
-    client.auth_decide(&rid, true, "e2e 人工批准").expect("人工批准失败");
-    let (status, body) = approve.join().expect("审批线程失败");
-    assert_eq!(status, 200, "人工批准后解密失败: {}", String::from_utf8_lossy(&body));
-    assert_eq!(String::from_utf8_lossy(&body), plain);
-    assert!(
-        client.auth_decide(&rid, true, "重复提交").is_err(),
-        "同一申请不应允许重复批准"
-    );
-
-    // ---------- 人工审批：拒绝 ----------
-    let caller_reject = Harness::new_caller(&base);
-    let file_for_reject = cm.file_id.clone();
-    let reject = std::thread::spawn(move || {
-        caller_reject.decrypt(&file_for_reject, "opType=PREVIEW&requester=PLM&reason=reject")
-    });
-    let rid2 = wait_pending(&client, &cm.file_id, 15).expect("未收到人工审批申请");
-    client.auth_decide(&rid2, false, "e2e 人工拒绝").expect("人工拒绝失败");
-    let (status, body) = reject.join().expect("拒绝线程失败");
-    assert_eq!(status, 403, "拒绝后不应解密成功: {}", String::from_utf8_lossy(&body));
-
-    // 恢复默认策略，继续后续场景
-    let mut restore = client.policy();
-    restore.auto_ops = vec!["PREVIEW".to_string()];
-    restore.manual_ops = vec!["DOWNLOAD".to_string(), "EXPORT".to_string()];
-    client.set_policy(restore).expect("恢复策略失败");
-
-    // ---------- KEK 轮换后：新文件用新版本，历史文件仍可解 ----------
-    let v2 = client.client_kek_rotate().expect("KEK 轮换失败");
-    assert!(v2 >= 2);
-    let cm2 = client
-        .upload_with_progress(&src, "P-DEFAULT", &sink)
-        .expect("轮换后上传失败");
-    let (s2, b2) = caller.decrypt(&cm2.file_id, "opType=PREVIEW&requester=PLM");
-    assert_eq!(s2, 200, "轮换后新文件解密失败: {}", String::from_utf8_lossy(&b2));
-    let (s1, b1) = caller.decrypt(&cm.file_id, "opType=PREVIEW&requester=PLM");
-    assert_eq!(s1, 200, "轮换后历史文件解密失败: {}", String::from_utf8_lossy(&b1));
-
-    // ---------- 客户端离线：服务端必须拒绝 ----------
+    // ==================== 换电脑：先拒绝，恢复私钥后可解密 ====================
+    assert!(client.identity_backup(BACKUP_PASS).is_err(), "不得覆盖原有恢复备份");
     drop(client);
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let (status, body) = caller.decrypt(&cm.file_id, "opType=PREVIEW&requester=PLM");
-    assert_eq!(
-        status, 409,
-        "客户端离线时服务端不应解密成功: {}",
-        String::from_utf8_lossy(&body)
+
+    // 同一 Windows 用户下切换成员，必须使用独立设备和本机密钥。
+    // 模拟旧版本误把 alice 的设备文件迁到 bob 的文件名。
+    let old = home.join("device-tenant-A-alice.key");
+    let misnamed = home.join("device-tenant-A-bob.key");
+    std::fs::copy(&old, &misnamed).unwrap();
+    let second = connect(&base, "bob", BOB_PASS, "e2e-bob");
+    assert_ne!(std::fs::read(&old).unwrap(), std::fs::read(&misnamed).unwrap());
+    assert!(std::fs::read_dir(&home).unwrap().flatten().any(|entry| {
+        entry.path().extension().is_some_and(|s| s == "bak")
+            && std::fs::read(entry.path()).unwrap() == std::fs::read(&old).unwrap()
+    }));
+    assert_ne!(first, second.client_kek_info().unwrap().kek_id);
+    assert!(second.download_with_progress(&local.file_id, &out, &sink).is_err());
+    let foreign = home.join("other-device.bin");
+    second.client_kek_backup(foreign.to_str().unwrap()).unwrap();
+    drop(second);
+
+    // 重现旧版跨设备恢复后登录触发 40306。没有匹配的备份时只暂停单机功能。
+    let saved = std::fs::read(&original).unwrap();
+    std::fs::copy(&foreign, &original).unwrap();
+    let limited = connect(&base, "alice", ALICE_PASS, "e2e-alice-pc1");
+    assert!(limited.client_kek_info().is_err());
+    assert!(limited.client_kek_restore(foreign.to_str().unwrap()).is_err());
+    limited.download_with_progress(&hosted.file_id, &out, &sink).unwrap();
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), plain);
+    drop(limited);
+
+    let previous = original.with_extension("before-restore.bin");
+    std::fs::write(&previous, &saved).unwrap();
+    let owner = connect(&base, "alice", ALICE_PASS, "e2e-alice-pc1");
+    assert_eq!(first, owner.client_kek_info().unwrap().kek_id);
+    assert!(owner.client_kek_restore(foreign.to_str().unwrap()).is_err());
+    assert_eq!(std::fs::read(&original).unwrap(), std::fs::read(&foreign).unwrap());
+    assert_eq!(std::fs::read(&previous).unwrap(), saved);
+    owner.download_with_progress(&local.file_id, &out, &sink).unwrap();
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), plain);
+    let decide = |approver: &Client, name: &str, approve: bool| {
+        let state = approver.shared_status().unwrap();
+        let r = state["requests"].as_array().unwrap().iter().find(|r| r["username"] == name).expect("未收到设备申请");
+        let id = r["requestId"].as_str().unwrap();
+        let fp = r["fingerprint"].as_str().unwrap();
+        assert!(approver.decide_device(id, "invalid", true).is_err());
+        approver.decide_device(id, fp, approve).unwrap();
+        assert!(approver.decide_device(id, fp, true).is_err());
+    };
+    decide(&owner, "bob", false);
+    drop(owner);
+    let second = connect(&base, "bob", BOB_PASS, "e2e-bob");
+    assert_eq!(second.shared_status().unwrap()["deviceStatus"], "REJECTED");
+    second.join_team(true).unwrap();
+    drop(second);
+    let owner = connect(&base, "alice", ALICE_PASS, "e2e-alice-pc1");
+    decide(&owner, "bob", true);
+    drop(owner);
+    let second = connect(&base, "bob", BOB_PASS, "e2e-bob");
+    assert!(second.shared_rotate().is_err());
+    second.open_portable(&package, &mut std::fs::File::create(&out).unwrap()).unwrap();
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), plain);
+    second.download_with_progress(&up.file_id, &out, &sink).unwrap();
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), plain);
+    drop(second);
+    let owner = connect(&base, "alice", ALICE_PASS, "e2e-alice-pc1");
+    let bob_home = home.join("bob-pc2");
+    std::env::set_var("PLMSEC_HOME", &bob_home);
+    let new_bob = connect(&base, "bob", BOB_PASS, "e2e-bob-pc2");
+    assert!(new_bob.open_portable(&package, &mut std::fs::File::create(&out).unwrap()).is_err());
+    assert!(new_bob.download_with_progress(&up.file_id, &out, &sink).is_err());
+    drop(new_bob);
+    std::env::set_var("PLMSEC_HOME", &home);
+    let old_bob = connect(&base, "bob", BOB_PASS, "e2e-bob");
+    decide(&old_bob, "bob", true);
+    drop(old_bob);
+    let replacement = home.join("replacement");
+    std::env::set_var("PLMSEC_HOME", &replacement);
+    let replacement_bob = connect(&base, "bob", BOB_PASS, "replacement");
+    assert_eq!(replacement_bob.shared_status().unwrap()["deviceStatus"], "PENDING");
+    decide(&owner, "bob", true);
+    replacement_bob.download_with_progress(&up.file_id, &out, &sink).unwrap();
+    drop(replacement_bob);
+    std::env::set_var("PLMSEC_HOME", &home);
+    owner.shared_rotate().expect("管理员更新密钥");
+    let next = owner.upload_with_progress(&src, "P-DEFAULT", &sink).unwrap();
+    drop(owner);
+    std::env::set_var("PLMSEC_HOME", &bob_home);
+    let new_bob = connect(&base, "bob", BOB_PASS, "e2e-bob-pc2");
+    for id in [&up.file_id, &next.file_id] {
+        new_bob.download_with_progress(id, &out, &sink).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), plain);
+    }
+    drop(new_bob);
+    std::env::set_var("PLMSEC_HOME", &home);
+    let owner = connect(&base, "alice", ALICE_PASS, "e2e-alice-pc1");
+    owner.set_sharing(&up.file_id, false).unwrap();
+    assert_eq!(bob.get_status(&format!("{meta}/wrapped-dek")), 403);
+    assert_eq!(bob.get_status(&format!("{meta}/download")), 403);
+    drop(owner);
+
+    let new_home = home.join("new-pc");
+    std::fs::create_dir_all(&new_home).unwrap();
+    std::env::set_var("PLMSEC_HOME", &new_home);
+    let other = connect(&base, "alice", ALICE_PASS, "e2e-alice-pc2");
+    let st = other.shared_status().expect("读取新机状态失败");
+    assert!(other.identity_backup(BACKUP_PASS).is_err(), "新机不得覆盖原机备份");
+    assert_eq!(st["identityState"], "MISMATCH", "新机应识别出私钥不匹配");
+    assert!(
+        other.download_with_progress(&up.file_id, &out, &sink).is_err(),
+        "未恢复私钥时不得输出明文"
     );
 
-    // 模式由 KEK 归属决定，无需切换租户状态
+    other.identity_restore(BACKUP_PASS).expect("恢复原私钥失败");
+    let dl = match other.download_with_progress(&up.file_id, &out, &sink).expect("恢复后下载失败") {
+        plmsec_client::DownloadResult::Completed(o) => o,
+        other => panic!("恢复私钥后应直接解密: {other:?}"),
+    };
+    assert!(dl.sha256_verified);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), plain);
 
+    other.set_sharing(&up.file_id, true).unwrap();
+    other.shared_revoke(&bob_id).unwrap();
+    other.shared_rotate().unwrap();
+    drop(other);
+    std::env::set_var("PLMSEC_HOME", &bob_home);
+    let revoked = connect(&base, "bob", BOB_PASS, "e2e-bob-pc2");
+    assert_eq!(revoked.shared_status().unwrap()["deviceStatus"], "REVOKED");
+    assert!(revoked.download_with_progress(&up.file_id, &out, &sink).is_err());
+    drop(revoked);
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -311,5 +403,7 @@ fn policy_defaults_are_safe() {
     assert_eq!(p.decide("PLM", "PREVIEW"), "AUTO");
     assert_eq!(p.decide("PLM", "DOWNLOAD"), "MANUAL");
     assert_eq!(p.decide("PLM", "EXPORT"), "MANUAL");
+    assert_eq!(p.decide("MEMBER", "DOWNLOAD"), "MANUAL");
+    assert_eq!(p.decide("CONSOLE", "DOWNLOAD"), "MANUAL");
     assert_eq!(p.decide("OTHER", "PREVIEW"), "DENY");
 }

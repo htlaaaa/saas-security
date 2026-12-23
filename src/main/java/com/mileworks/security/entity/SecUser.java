@@ -11,6 +11,9 @@ public class SecUser {
     private String tenantId;
     private String plmUserId;
     private String username;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @lombok.ToString.Exclude
+    private String passwordHash;
     private String displayName;
     private String email;
     private String role;

@@ -273,6 +273,43 @@
     color:var(--accent);font-size:11.5px;font-weight:600;text-align:center}
   .chain-detail{color:var(--muted);font-size:12px;line-height:1.6;word-break:break-all}
   .chain-arrow{color:#c3c8cf;font-size:12px;margin:3px 0 3px 26px}
+  /* 控制台与桌面端共用的导航、指标及焦点样式 */
+  :root{--sidebar:216px;--bg:#f3f6fb;--line:#dfe6f0;--text:#172940;--muted:#586b83;--muted-2:#64758b;--accent:#235acb;--radius:13px}
+  .app{min-width:0;grid-template-columns:var(--sidebar) minmax(0,1fr);grid-template-rows:64px minmax(0,1fr) 36px}
+  .sidebar{background:#102441;color:white;border:0;overflow:auto}
+  .sidebar .brand{height:64px;flex:none;border-color:#ffffff1c}
+  .sidebar .brand-mark{width:32px;height:32px;border-radius:10px;background:#306bea}
+  .brand-mark svg{width:20px;height:20px}
+  .sidebar .brand-sub,.sidebar-foot{color:#9db3d0;border-color:#ffffff1c}
+  .nav{gap:5px;padding:20px 12px}
+  .nav-item{padding:12px 14px;color:#c8d6ec;gap:12px}
+  .nav-item:hover{background:#ffffff10;color:white}
+  .nav-item.active{background:#245fd8;color:white}
+  .main{padding:24px 28px 32px}
+  .card,.stat{min-width:0;box-shadow:0 3px 12px #18365906}
+  .card{overflow-x:auto;padding:19px}
+  .stat{position:relative;padding:18px}
+  .stat .value{font-size:27px;font-variant-numeric:tabular-nums}
+  .stat .sub{margin-top:5px}
+  .stat-icon{position:absolute;right:14px;top:14px;color:#245fd8;background:#eef4ff;width:32px;height:32px;display:grid;place-items:center;border-radius:10px}
+  .stat:nth-child(3) .stat-icon{color:#08786a;background:#e2f7f2}
+  .page-head,.toolbar,.card-head{flex-wrap:wrap}
+  .page-head h1{font-size:23px;letter-spacing:.02em}
+  .grid-2{grid-template-columns:minmax(0,1.65fr) minmax(280px,1fr)}
+  .mode-strip{display:flex;flex-wrap:wrap;align-items:center;gap:18px;padding:12px 18px;margin-bottom:16px}
+  .mode-strip button{display:flex;align-items:center;gap:7px;color:var(--text)}
+  .mode-strip button:hover{color:var(--accent)}
+  .mode-bar{height:8px;border-radius:6px;flex:1;min-width:100px;overflow:hidden;background:#dbe3ef}
+  .mode-bar.filled{background:#158477}
+  .mode-bar span{display:block;height:100%;background:#336ae3}
+  .mode-dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#336ae3}
+  .mode-dot.client{background:#158477}
+  .tag-client{color:#086b60;background:#e5f8f3;border-color:#b9e6da}
+  .recent-name{display:block;max-width:220px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;text-align:left}
+  :is(button,input,select,a):focus-visible{outline:3px solid #74a6ff;outline-offset:2px}
+  @media(max-width:1180px){:root{--sidebar:188px}.main{padding:18px}.stat-grid{gap:10px}.stat-icon{display:none}.grid-2{grid-template-columns:1fr!important}.topbar .page-sub{display:none}}
+  @media(max-width:920px){.stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.topbar,.footer{overflow:auto}.topbar>*{flex-shrink:0}.main{padding:14px}.sidebar .brand{padding:0 10px}}
+  @media(max-width:690px){:root{--sidebar:60px}.nav{padding:14px 7px}.nav-item{justify-content:center}.nav-item span,.sidebar-foot,.brand-name,.brand-sub,.user-chip,.tenant-picker>span{display:none}.topbar{gap:8px;padding:0 10px}.stat{padding:12px}.stat .value{font-size:20px}.modal{max-width:95vw}}
 </style>
 </head>
 <body>
@@ -555,7 +592,7 @@ function bindLogin(){
 function renderNav(){
   const nav = document.getElementById('nav');
   nav.innerHTML = NAV.map(n =>
-    '<button class="nav-item' + (state.route === n.key ? ' active' : '') + '" data-route="' + n.key + '">' +
+    '<button class="nav-item' + (state.route === n.key ? ' active' : '') + '" data-route="' + n.key + '" aria-label="' + esc(n.label) + '" title="' + esc(n.label) + '">' +
       ICONS[n.key] + '<span>' + n.label + '</span></button>'
   ).join('');
   nav.querySelectorAll('.nav-item').forEach(b => {
@@ -629,10 +666,22 @@ async function renderRoute(){
 }
 
 /* ==================== 工作台 ==================== */
+function fileProtection(f){
+  if (!f.encrypted) return '<span class="tag tag-bad">未加密</span>';
+  if (f.keyMode === 'SHARED_KEK') return '<span class="tag tag-client">企业自管</span>';
+  return f.keyMode === 'CLIENT_MANAGED'
+    ? '<span class="tag tag-client">旧版单机</span>'
+    : '<span class="tag tag-accent">平台托管</span>';
+}
+
 async function renderDashboard(){
   const q = state.tenant ? ('?tenantId=' + encodeURIComponent(state.tenant)) : '';
   const d = await api('/dashboard' + q);
   const s = d.stats || {};
+  const clients = Number(s.clientManagedCount || 0);
+  const teams = Number(s.sharedKekCount || 0);
+  const servers = Math.max(0, s.fileCount - clients - teams);
+  const serverPercent = s.fileCount ? 100 * servers / s.fileCount : 0;
   const deps = d.dependencies || {};
   const transit = d.transit || {};
   const depRow = (label, key) => {
@@ -641,10 +690,10 @@ async function renderDashboard(){
       '<span class="k">' + label + '</span><span class="v">' + (v === 'UP' ? '正常' : '不可用') + '</span></div>';
   };
   const fileRows = (d.recentFiles || []).map(f =>
-    '<tr><td class="strong">' + esc(f.fileName) + '</td>' +
+    '<tr><td><button class="link strong recent-name" data-recent="' + esc(f.fileId) + '" data-tenant="' + esc(f.tenantId) + '" title="' + esc(f.fileName) + '">' + esc(f.fileName) + '</button></td>' +
     '<td>' + esc(f.tenantName) + '</td>' +
     '<td class="num">' + fmtBytes(f.plainSize) + '</td>' +
-    '<td>' + (f.encrypted ? '<span class="tag tag-ok">已加密</span>' : '<span class="tag tag-bad">未加密</span>') + '</td>' +
+    '<td>' + fileProtection(f) + '</td>' +
     '<td class="muted nowrap">' + fmtShortTime(f.createdAt) + '</td></tr>'
   ).join('');
   const feed = (d.recentAudit || []).map(a =>
@@ -657,23 +706,26 @@ async function renderDashboard(){
   ).join('');
 
   setView(
-    '<div class="stat-grid">' +
-      statCard('租户数量', s.tenantCount, state.tenant ? '当前租户范围' : '平台租户总数') +
-      statCard('文件总数', s.fileCount, '有效文件记录') +
-      statCard('加密文件', s.encryptedFileCount, 'AES-256-GCM · KEK ' + (s.keyCount || 0) + ' 把') +
-      statCard('存储空间', fmtBytes(s.cipherBytes), '密文占用（原始 ' + fmtBytes(s.plainBytes) + '）') +
-    '</div>' +
-    '<div class="flex gap8" style="margin-bottom:14px;flex-wrap:wrap">' +
-      '<button class="btn btn-primary" data-act="upload">上传文件</button>' +
+    '<div class="page-head"><div><h1>文件安全总览</h1><p>' + esc(currentScopeName()) + ' · 更新于 ' + new Date().toLocaleTimeString('zh-CN') + '</p></div>' +
+      '<div style="flex:1"></div><button class="btn" data-act="refresh">刷新</button>' +
       '<button class="btn" data-act="createTenant">创建租户</button>' +
-      '<button class="btn" data-go="files">查看文件</button>' +
-      '<button class="btn" data-go="keys">密钥管理</button>' +
+      '<button class="btn btn-primary" data-act="upload">上传文件</button></div>' +
+    '<div class="stat-grid">' +
+      statCard('平台文件', s.fileCount, '不含仅保存在电脑的文件', 'files') +
+      statCard('已加密文件', s.encryptedFileCount, 'AES-256-GCM 分块加密', 'keys') +
+      statCard('密文占用', fmtBytes(s.cipherBytes), '原始大小 ' + fmtBytes(s.plainBytes), 'dashboard') +
+      statCard('租户数量', s.tenantCount, '平台密钥 ' + (s.keyCount || 0) + ' 把', 'tenants') +
     '</div>' +
+    '<div class="card mode-strip"><strong>密钥归属</strong>' +
+      '<div class="mode-bar' + (s.fileCount ? ' filled' : '') + '" aria-hidden="true"><span style="width:' + serverPercent + '%"></span></div>' +
+      '<button class="link" data-mode="SERVER_MANAGED"><i class="mode-dot"></i>平台托管 <b>' + servers + '</b> ›</button>' +
+      '<button class="link" data-mode="SHARED_KEK"><i class="mode-dot client"></i>企业自管 <b>' + teams + '</b> ›</button>' +
+      '<button class="link" data-mode="CLIENT_MANAGED"><i class="mode-dot client"></i>旧版单机 <b>' + clients + '</b> ›</button></div>' +
     '<div class="grid-2">' +
       '<div class="card"><div class="card-head"><h3>最近文件</h3><span class="hint">最近 5 条</span>' +
         '<span class="spacer" style="flex:1"></span><button class="link" data-go="files">查看全部</button></div>' +
         (fileRows
-          ? '<table><thead><tr><th>文件名称</th><th>所属租户</th><th class="num">原始大小</th><th>加密状态</th><th>上传时间</th></tr></thead><tbody>' + fileRows + '</tbody></table>'
+          ? '<table><thead><tr><th>文件名称</th><th>所属租户</th><th class="num">原始大小</th><th>密钥管理方式</th><th>上传时间</th></tr></thead><tbody>' + fileRows + '</tbody></table>'
           : '<div class="empty"><h4>还没有文件</h4><p>上传第一个文件，系统会自动生成 DEK 并加密保存。</p><button class="btn btn-primary" data-act="upload">上传第一个文件</button></div>') +
       '</div>' +
       '<div class="card"><div class="card-head"><h3>系统状态</h3></div>' +
@@ -710,7 +762,15 @@ async function renderDashboard(){
     '</div>'
   );
 
-  document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => { location.hash = '#/' + b.dataset.go; });
+  document.querySelector('[data-act="refresh"]').onclick = renderRoute;
+  document.querySelectorAll('[data-recent]').forEach(b => b.onclick = () => openFileDrawer(b.dataset.tenant, b.dataset.recent));
+  document.querySelectorAll('[data-mode],[data-go]').forEach(b => b.onclick = () => {
+    if (b.dataset.mode || b.dataset.go === 'files') {
+      state.fileQuery = ''; state.fileRange = ''; state.filePage = 1;
+      state.fileStatus = b.dataset.mode || '';
+    }
+    location.hash = '#/' + (b.dataset.go || 'files');
+  });
   document.querySelectorAll('[data-act="upload"]').forEach(b => b.onclick = openUploadModal);
   document.querySelectorAll('[data-act="createTenant"]').forEach(b => b.onclick = openCreateTenantModal);
   document.querySelectorAll('[data-audit]').forEach(el => el.onclick = () => openAuditDrawer(el.dataset.audit));
@@ -718,8 +778,8 @@ async function renderDashboard(){
     '数据库 ' + deps.database + ' · OpenBao ' + deps.openbao + ' · 存储 ' + deps.storage;
 }
 
-function statCard(label, value, sub){
-  return '<div class="stat"><div class="label">' + label + '</div>' +
+function statCard(label, value, sub, icon){
+  return '<div class="stat">' + (icon ? '<span class="stat-icon">' + ICONS[icon] + '</span>' : '') + '<div class="label">' + label + '</div>' +
     '<div class="value">' + esc(value) + '</div><div class="sub">' + esc(sub) + '</div></div>';
 }
 
@@ -750,11 +810,11 @@ async function renderFiles(){
       '<td>' + esc(f.tenantName) + '</td>' +
       '<td class="num">' + fmtBytes(f.plainSize) + '</td>' +
       '<td>v' + esc(f.fileVersion || 1) + '</td>' +
-      '<td>' + (f.encrypted ? '<span class="tag tag-ok">已加密</span>' : '<span class="tag tag-bad">未加密</span>') + '</td>' +
+      '<td>' + fileProtection(f) + '</td>' +
       '<td class="muted nowrap">v' + esc(f.keyVersion || '—') + '</td>' +
       '<td class="muted nowrap">' + fmtTime(f.createdAt) + '</td>' +
       '<td><div class="row-actions">' +
-        '<button class="link" data-act="download">下载</button>' +
+        '<button class="link" data-act="download">' + (['CLIENT_MANAGED','SHARED_KEK'].includes(f.keyMode) ? '申请解密' : '下载明文') + '</button>' +
         '<button class="link" data-act="detail">详情</button>' +
         '<button class="link danger" data-act="delete">删除</button>' +
       '</div></td>' +
@@ -769,7 +829,11 @@ async function renderFiles(){
       '<div class="toolbar">' +
         '<div class="search"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>' +
           '<input type="text" id="fileSearch" placeholder="搜索文件名称" value="' + esc(state.fileQuery) + '"></div>' +
-        '<select id="fileStatus"><option value="">全部状态</option>' +
+        '<button class="btn btn-sm" id="fileFind">搜索</button>' +
+        '<select id="fileStatus" aria-label="密钥归属与加密状态"><option value="">全部文件</option>' +
+          '<option value="SERVER_MANAGED"' + (state.fileStatus === 'SERVER_MANAGED' ? ' selected' : '') + '>平台托管</option>' +
+          '<option value="SHARED_KEK"' + (state.fileStatus === 'SHARED_KEK' ? ' selected' : '') + '>企业自管</option>' +
+          '<option value="CLIENT_MANAGED"' + (state.fileStatus === 'CLIENT_MANAGED' ? ' selected' : '') + '>旧版单机</option>' +
           '<option value="ENCRYPTED"' + (state.fileStatus === 'ENCRYPTED' ? ' selected' : '') + '>已加密</option></select>' +
         '<select id="fileRange">' +
           '<option value="">全部时间</option>' +
@@ -783,12 +847,12 @@ async function renderFiles(){
         (state.fileQuery || state.fileStatus || state.fileRange ? '<button class="btn btn-sm" id="fileReset">重置</button>' : '') +
       '</div>' +
       (rows
-        ? '<table><thead><tr><th class="pick"><input type="checkbox" id="fileAll"></th><th>文件名称</th><th>所属租户</th><th class="num">原始大小</th><th>文件版本</th><th>加密状态</th><th>密钥版本</th><th>上传时间</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table>' +
+        ? '<table><thead><tr><th class="pick"><input type="checkbox" id="fileAll"></th><th>文件名称</th><th>所属租户</th><th class="num">原始大小</th><th>文件版本</th><th>密钥管理方式</th><th>密钥版本</th><th>上传时间</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table>' +
           '<div class="pager"><span>共 ' + (d.total || 0) + ' 条 · 第 ' + state.filePage + '/' + totalPages + ' 页</span><span class="spacer"></span>' +
           '<button class="btn btn-sm" id="prevPage"' + (state.filePage <= 1 ? ' disabled' : '') + '>上一页</button>' +
           '<button class="btn btn-sm" id="nextPage"' + (state.filePage >= totalPages ? ' disabled' : '') + '>下一页</button></div>'
-        : '<div class="empty"><h4>' + (state.fileQuery || state.fileStatus ? '没有匹配的文件' : '还没有文件') + '</h4>' +
-          '<p>' + (state.fileQuery || state.fileStatus ? '尝试调整搜索条件。' : '上传第一个文件，系统会生成独立 DEK 并加密保存。') + '</p>' +
+        : '<div class="empty"><h4>' + (state.fileQuery || state.fileStatus || state.fileRange ? '没有匹配的文件' : '还没有文件') + '</h4>' +
+          '<p>' + (state.fileQuery || state.fileStatus || state.fileRange ? '尝试调整搜索条件。' : '上传第一个文件，系统会生成独立 DEK 并加密保存。') + '</p>' +
           '<button class="btn btn-primary" data-act="upload">上传' + (state.fileQuery ? '文件' : '第一个文件') + '</button></div>') +
     '</div>'
   );
@@ -863,8 +927,10 @@ async function renderFiles(){
   syncSelection();
   const search = document.getElementById('fileSearch');
   if (search) {
+    const find = () => { state.fileQuery = search.value.trim(); state.filePage = 1; renderRoute(); };
+    document.getElementById('fileFind').onclick = find;
     search.onkeydown = (e) => {
-      if (e.key === 'Enter') { state.fileQuery = search.value.trim(); state.filePage = 1; renderRoute(); }
+      if (e.key === 'Enter' && !e.isComposing) find();
     };
   }
   const st = document.getElementById('fileStatus');
@@ -903,6 +969,7 @@ async function openFileDrawer(tenantId, fileId){
         ).join('') + '</div>' +
       '</div>' +
       '<div class="section"><h4>基本信息</h4><dl class="kv">' +
+        kv('访问范围', f.tenantShared ? '企业共享' : '按单独授权访问') +
         kv('文件 ID', esc(f.fileId), 'mono') + kv('原始文件名', esc(f.fileName)) +
         kv('文件版本', 'v' + esc(f.fileVersion || 1)) +
         kv('所属租户', esc(f.tenantName) + '（' + esc(f.tenantId) + '）') +
@@ -923,10 +990,31 @@ async function openFileDrawer(tenantId, fileId){
     );
     layer.setFoot(
       '<button class="btn" data-d="close">关闭</button>' +
-      '<button class="btn" data-d="download">下载解密文件</button>' +
+      (f.keyMode === 'SERVER_MANAGED' && f.uploaderId === (state.user || {}).userId
+        ? '<button class="btn" data-d="sharing">' + (f.tenantShared ? '停止共享' : '共享给企业') + '</button>' : '') +
+      '<button class="btn" data-d="download">' + (['CLIENT_MANAGED','SHARED_KEK'].includes(f.keyMode) ? '申请解密' : '下载明文') + '</button>' +
       '<button class="btn btn-danger" data-d="delete">删除文件</button>'
     );
     layer.foot.querySelector('[data-d="close"]').onclick = layer.close;
+    const sharing = layer.foot.querySelector('[data-d="sharing"]');
+    if (sharing) sharing.onclick = async () => {
+      const ok = await confirmModal({
+        title: sharing.textContent,
+        message: f.tenantShared ? '停止共享后，个人授权和已下载的副本仍然有效。' :
+          '「' + f.tenantName + '」当前及以后加入的正式成员都可以下载「' + f.fileName + '」的明文。',
+        confirmText: sharing.textContent
+      });
+      if (!ok) return;
+      sharing.disabled = true;
+      try {
+        await api('/files/' + encodeURIComponent(fileId) + '/sharing?tenantId=' + encodeURIComponent(tenantId),
+          { method: 'POST', body: { shared: !f.tenantShared } });
+        layer.close();
+        toast(f.tenantShared ? '已停止企业共享' : '已开启企业共享', 'ok');
+        await renderRoute();
+      } catch (e) { toast(e.message, 'bad'); }
+      finally { sharing.disabled = false; }
+    };
     layer.foot.querySelector('[data-d="download"]').onclick = () => {
       layer.close(); openDownloadModal(tenantId, fileId);
     };
@@ -960,7 +1048,7 @@ async function openDownloadModal(tenantId, fileId){
   const layer = openModal({
     title: '正在解密文件',
     body: '<ul class="steps" id="dlSteps">' +
-      dlStep('获取文件密钥', 'wait') + dlStep('OpenBao 解包 DEK', 'wait') +
+      dlStep('获取文件密钥', 'wait') + dlStep('确认解密方式', 'wait') +
       dlStep('AES-256-GCM 解密', 'wait') + dlStep('完整性校验', 'wait') +
     '</ul><div id="dlResult"></div>',
     foot: '<button class="btn" data-d="close">关闭</button>',
@@ -981,10 +1069,28 @@ async function openDownloadModal(tenantId, fileId){
   try {
     setStep(0, 'run');
     const detail = await api('/files/' + encodeURIComponent(fileId) + '?tenantId=' + encodeURIComponent(tenantId));
-    setStep(0, 'ok', '密钥 ' + detail.keyName + ' v' + detail.keyVersion);
-    setStep(1, 'run'); setStep(2, 'run'); setStep(3, 'wait');
+    setStep(0, 'ok', detail.fileName);
+    if (!layer.el.isConnected) return;
+    const client = ['CLIENT_MANAGED','SHARED_KEK'].includes(detail.keyMode);
+    stepsEl.children[1].querySelector('.nm').textContent = client ? '请求客户端授权' : 'OpenBao 解包 DEK';
+    if (client) {
+      const approved = await confirmModal({
+        title: '申请解密并下载明文',
+        message: '将向有权解密的客户设备申请本次明文。批准后平台会接收并转交文件。申请解密「' + detail.fileName + '」。获批后浏览器会下载明文，请妥善保管。',
+        confirmText: '发送申请'
+      });
+      if (!approved || !layer.el.isConnected) { layer.close(); return; }
+    }
+    setStep(1, 'run', detail.keyMode === 'SHARED_KEK' ? '请企业管理员在客户端「明文申请」中确认' : client ? '请原设备在「更多工具 → 旧文件审批」中确认' : '正在请求密钥');
+    const controller = new AbortController();
+    const cancel = () => { controller.abort(); layer.close(); };
+    layer.foot.querySelector('[data-d="close"]').textContent = '停止等待';
+    layer.foot.querySelector('[data-d="close"]').onclick = cancel;
+    layer.el.querySelector('[data-x]').onclick = cancel;
+    layer.el.onclick = e => { if (e.target === layer.el) cancel(); };
 
     const res = await fetch(API + '/files/' + encodeURIComponent(fileId) + '/download', {
+      signal: controller.signal,
       headers: { 'Authorization': 'Bearer ' + state.token, 'X-Tenant-Id': tenantId }
     });
     if (!res.ok) {
@@ -998,10 +1104,12 @@ async function openDownloadModal(tenantId, fileId){
     const integrity = res.headers.get('X-Integrity-Ok');
     const sha = res.headers.get('X-Plain-Sha256') || '';
     const cost = res.headers.get('X-Decrypt-Cost-Ms') || '—';
-    setStep(1, 'ok', keyName + ' v' + keyVersion + ' 解包成功');
+    setStep(1, 'ok', detail.keyMode === 'SHARED_KEK' ? '企业管理员已批准本次交付' : keyName + ' v' + keyVersion + ' 解包成功');
     setStep(2, 'ok', 'AES-256-GCM 分块解密完成');
     setStep(3, integrity === 'true' ? 'ok' : 'bad', 'SHA-256 ' + (integrity === 'true' ? '一致' : '不一致'));
+    if (integrity !== 'true') throw new Error('完整性校验未通过，已停止下载');
     const blob = await res.blob();
+    if (!layer.el.isConnected) return;
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url; a.download = detail.fileName || 'download';
@@ -1022,6 +1130,10 @@ async function openDownloadModal(tenantId, fileId){
       '<div class="small">' + esc(e.message) + '</div></div></div>';
     const running = Array.from(stepsEl.children).findIndex(li => li.dataset.status === 'run');
     if (running >= 0) setStep(running, 'bad', e.message);
+  } finally {
+    const close = layer.foot.querySelector('[data-d="close"]');
+    close.textContent = '关闭';
+    close.onclick = layer.close;
   }
 }
 
@@ -1047,7 +1159,7 @@ function openUploadModal(){
     title: '上传文件',
     body:
       '<div class="field"><label>所属租户</label><select id="upTenant">' + options + '</select>' +
-        '<div class="desc">文件将使用该租户独立的 KEK 包装 DEK，租户之间密钥互不通用。</div></div>' +
+        '<div class="desc">平台接收原文件并加密保存。所选企业的成员默认均可下载，其他企业无法访问。</div></div>' +
       '<div class="dropzone" id="dropzone"><input type="file" id="upInput" multiple hidden>' +
         '<strong>拖拽文件到此处，或点击选择文件</strong><span class="small">支持多文件上传</span></div>' +
       '<div class="uplist" id="upList"></div>' +
@@ -1360,6 +1472,7 @@ function openTenantDrawer(code){
         '<td>' + statusTag(u.status) + '</td>' +
         '<td class="muted nowrap">' + (u.lastLoginTime ? fmtTime(u.lastLoginTime) : '尚未登录') + '</td>' +
         '<td><div class="row-actions">' +
+          '<button class="link" data-act="password" data-uid="' + esc(u.userId) + '" data-name="' + esc(u.username) + '">' + (u.passwordSet ? '重置密码' : '设置密码') + '</button>' +
           (u.status === 'ACTIVE'
             ? '<button class="link" data-act="udisable" data-uid="' + esc(u.userId) + '">停用</button>'
             : '<button class="link" data-act="uenable" data-uid="' + esc(u.userId) + '">启用</button>') +
@@ -1371,6 +1484,28 @@ function openTenantDrawer(code){
       '</div>';
   };
   const bindUsers = () => {
+    layer.body.querySelectorAll('[data-act="password"]').forEach(b => {
+      b.onclick = () => {
+        const dialog = openModal({
+          title: '设置登录密码 · ' + b.dataset.name,
+          body: memberPasswordField() + '<p class="small muted">保存后，该成员已登录的设备需重新登录。原文件密钥保持不变。</p>',
+          foot: '<button class="btn" data-cancel>取消</button><button class="btn btn-primary" data-save>保存密码</button>'
+        });
+        dialog.foot.querySelector('[data-cancel]').onclick = dialog.close;
+        const save = dialog.foot.querySelector('[data-save]');
+        save.onclick = async () => {
+          save.disabled = true;
+          try {
+            await api('/tenants/' + encodeURIComponent(code) + '/users/' + encodeURIComponent(b.dataset.uid) + '/password',
+              { method: 'POST', body: { password: dialog.body.querySelector('[data-password]').value } });
+            dialog.close();
+            toast('密码已设置', 'ok');
+            await loadUsers();
+          } catch (e) { toast(e.message, 'bad'); }
+          finally { save.disabled = false; }
+        };
+      };
+    });
     layer.body.querySelectorAll('[data-act="udisable"],[data-act="uenable"]').forEach(b => {
       b.onclick = async () => {
         const uid = b.dataset.uid;
@@ -1493,12 +1628,17 @@ function openTenantDrawer(code){
 }
 
 /* 新增租户用户：用户是客户端登录的唯一凭证主体 */
+function memberPasswordField(){
+  return '<div class="field"><label>登录密码</label><input type="password" data-password autocomplete="new-password" maxlength="128" placeholder="至少 12 位"></div>';
+}
+
 function openCreateUserModal(tenantCode, onDone){
   const layer = openModal({
     title: '新增用户',
     body:
       '<div class="field"><label>用户名</label><input type="text" id="nuName" placeholder="alice">' +
         '<div class="desc">2-64 位字母、数字、下划线、点或短横线；客户端登录时填写该用户名。</div></div>' +
+      memberPasswordField() +
       '<div class="field"><label>显示名（可选）</label><input type="text" id="nuDisplay" placeholder="张三"></div>' +
       '<div class="field"><label>邮箱（可选）</label><input type="text" id="nuEmail" placeholder="a@example.com"></div>' +
       '<div class="field"><label>角色</label><select id="nuRole">' +
@@ -1518,7 +1658,7 @@ function openCreateUserModal(tenantCode, onDone){
     btn.disabled = true; btn.textContent = '创建中…';
     try {
       const r = await api('/tenants/' + encodeURIComponent(tenantCode) + '/users',
-        { method: 'POST', body: { username, displayName, email, role } });
+        { method: 'POST', body: { username, displayName, email, role, password: layer.body.querySelector('[data-password]').value } });
       toast('用户 ' + r.username + ' 创建成功', 'ok');
       layer.close();
       if (onDone) await onDone();
@@ -1643,54 +1783,68 @@ async function renderClients(){
 
   // 设备：被吊销的设备无法自行重新注册，这里提供恢复入口
   const devs = await api('/devices' + q);
-  const devRows = devs.map(v =>
-    '<tr data-tenant="' + esc(v.tenantCode) + '" data-device="' + esc(v.deviceId) + '">' +
-      '<td class="strong">' + esc(v.deviceName || '—') +
-        '<div class="small muted mono">' + esc(v.deviceId) + '</div></td>' +
-      '<td>' + esc(v.tenantName || v.tenantCode) + '</td>' +
-      '<td class="small">' + esc(v.osInfo || '—') + '</td>' +
-      '<td>' + clientStatusTag(v.status) + '</td>' +
-      '<td class="muted nowrap">' + fmtTime(v.createTime) + '</td>' +
+  const teamLabels = {
+    APPROVED:['tag-ok','已授权'], PENDING:['tag-warn','待确认'], NEW:['tag-muted','未申请'],
+    REJECTED:['tag-bad','已拒绝'], REVOKED:['tag-bad','已撤销'], UNAVAILABLE:['tag-muted','不可用'],
+    NOT_CONFIGURED:['tag-muted','企业未启用'], MISSING_PACKAGE:['tag-warn','待补发密钥包']
+  };
+  const approved = devs.filter(v => v.teamStatus === 'APPROVED').length;
+  const waiting = devs.filter(v => v.teamStatus === 'PENDING').length;
+  const deviceRow = v => {
+    const [tone,label] = teamLabels[v.teamStatus] || ['tag-muted','待核实'];
+    return '<tr data-tenant="' + esc(v.tenantCode) + '" data-device="' + esc(v.deviceId) + '">' +
+      '<td class="strong">' + esc(v.deviceName || '未命名设备') +
+      '<div class="small muted">' + esc(v.appVersion || '—') + ' · ' + esc(v.osInfo || '—') + '</div></td>' +
+      '<td>' + esc(v.username || '—') + '</td><td>' + esc(v.tenantName || v.tenantCode) + '</td>' +
+      '<td>' + clientStatusTag(v.status) + '</td><td><span class="tag '+tone+'">'+label+'</span></td>' +
       '<td class="muted nowrap">' + (v.lastSeenTime ? fmtTime(v.lastSeenTime) : '—') + '</td>' +
-      '<td><div class="row-actions">' +
-        (v.status === 'ACTIVE'
-          ? '<span class="small muted">正常</span>'
-          : '<button class="link" data-act="enableDev">恢复</button>') +
-      '</div></td></tr>').join('');
-
+      '<td>' + (v.status !== 'ACTIVE' ? '<button class="link" data-act="enableDev">恢复登录</button>'
+      : v.teamStatus === 'PENDING' ? '<span class="small">请在客户端确认</span>' : '—') + '</td></tr>';
+  };
   setView(
-    '<div class="page-head"><div><h1>客户端管理</h1><p>客户端托管 KEK 的在线状态、密钥元数据与反向解密授权申请。客户端 KEK 本体永不进入服务端，此处只有元数据。</p></div></div>' +
+    '<div class="page-head"><div><h1>客户端与设备</h1><p>新电脑登录后，企业管理员或本人已授权的电脑可在「企业与设备」核对并确认。平台无法代替客户批准。</p></div>' +
+    '<button class="btn" id="reloadDevices">刷新</button></div>' +
     '<div class="stat-grid" style="margin-bottom:14px">' +
-      statCard('在线客户端', online.length, 'WebSocket 长连接') +
-      statCard('待审批申请', d.pendingAuth || 0, '等待客户端决定') +
-      statCard('客户端 KEK', keks.length, '仅元数据，不含密钥') +
-      statCard('授权申请记录', reqs.length, '最近 100 条') +
+      statCard('已登记设备', devs.length, '当前列表，最多 500 台') +
+      statCard('已授权设备', approved, '已分发当前企业密钥包') +
+      statCard('等待确认', waiting, '需客户在客户端处理') +
+      statCard('在线通道', online.length, '已连接的客户端通道') +
     '</div>' +
-    '<div class="card" style="margin-bottom:14px"><div class="card-head"><h3>在线客户端</h3></div>' +
-      (onlineRows ? '<table><thead><tr><th>设备</th><th>租户</th><th>版本</th><th>KEK</th><th class="num">KEK 版本</th><th>最后心跳</th><th>状态</th></tr></thead><tbody>' + onlineRows + '</tbody></table>'
-        : '<div class="empty"><h4>当前没有在线客户端</h4><p>客户端离线时，服务端无法获得客户端托管文件的解密授权。</p></div>') +
-    '</div>' +
-    '<div class="card" style="margin-bottom:14px"><div class="card-head"><h3>客户端 KEK 元数据</h3></div>' +
-      (kekRows ? '<table><thead><tr><th>KEK 编号</th><th class="num">版本</th><th>所属设备</th><th>算法</th><th>状态</th><th>最近使用</th><th>登记时间</th></tr></thead><tbody>' + kekRows + '</tbody></table>'
-        : '<div class="empty"><h4>还没有客户端 KEK</h4><p>客户端首次启用「客户端托管」模式时会自动上报元数据。</p></div>') +
-    '</div>' +
-    '<div class="card"><div class="card-head"><h3>反向授权申请</h3></div>' +
-      (reqRows ? '<table><thead><tr><th>申请编号</th><th>租户</th><th>文件</th><th>目标设备</th><th>操作</th><th>申请方</th><th>状态</th><th>有效期至</th><th>申请时间</th></tr></thead><tbody>' + reqRows + '</tbody></table>'
-        : '<div class="empty"><h4>暂无授权申请</h4><p>服务端请求解密客户端托管文件时会在此处留下记录。</p></div>') +
-    '</div>' +
-    '<div class="card" style="margin-top:14px"><div class="card-head"><h3>设备</h3>' +
-      '<span class="small muted">吊销后的设备无法自行重新注册，可在此恢复</span></div>' +
-      (devRows
-        ? '<table><thead><tr><th>设备</th><th>租户</th><th>系统</th><th>状态</th><th>注册时间</th><th>最近在线</th><th>操作</th></tr></thead><tbody>' + devRows + '</tbody></table>'
-        : '<div class="empty"><h4>还没有设备</h4><p>客户端首次登录时会自动注册设备。</p></div>') +
-    '</div>'
+    '<div class="card"><div class="card-head"><h3>企业设备</h3><div class="row-actions">' +
+    '<select id="teamFilter" aria-label="授权筛选"><option value="">全部授权状态</option>' +
+    Object.entries(teamLabels).map(([k,v]) => '<option value="'+k+'">'+v[1]+'</option>').join('') +
+    '</select><input id="deviceQuery" placeholder="搜索账号、设备或企业" aria-label="搜索账号、设备或企业"></div></div>' +
+    '<table><thead><tr><th>设备 / 版本</th><th>账号</th><th>企业</th><th>设备登录</th><th>本地加解密</th><th>最近在线</th><th>操作</th></tr></thead>' +
+    '<tbody id="deviceRows">'+devs.map(deviceRow).join('')+'</tbody></table><div class="empty" id="deviceEmpty" hidden>没有符合条件的设备</div></div>' +
+    '<details class="card" style="margin-top:16px"><summary style="cursor:pointer">连接详情与旧版单机文件记录</summary>' +
+    '<h3>在线通道</h3><table><thead><tr><th>设备</th><th>企业</th><th>版本</th><th>密钥编号</th><th>版本</th><th>最后心跳</th><th>状态</th></tr></thead><tbody>'+onlineRows+'</tbody></table>' +
+    '<h3>旧版单机密钥</h3><table><thead><tr><th>编号</th><th>版本</th><th>设备</th><th>算法</th><th>状态</th><th>最近使用</th><th>登记时间</th></tr></thead><tbody>'+kekRows+'</tbody></table>' +
+    '<h3>旧版单机审批</h3><table><thead><tr><th>编号</th><th>企业</th><th>文件</th><th>设备</th><th>操作</th><th>申请方</th><th>状态</th><th>到期</th><th>时间</th></tr></thead><tbody>'+reqRows+'</tbody></table></details>'
   );
+  const query = document.getElementById('deviceQuery');
+  const filter = document.getElementById('teamFilter');
+  function filterRows() {
+    const search = query.value.toLowerCase().trim();
+    let matched = 0;
+    Array.from(document.getElementById('deviceRows').rows).forEach((row,i) => {
+      const v = devs[i];
+      row.hidden = (filter.value && filter.value !== v.teamStatus) ||
+        ![v.username,v.deviceName,v.tenantCode,v.tenantName,v.deviceId].join(' ').toLowerCase().includes(search);
+      if (!row.hidden) matched++;
+    });
+    document.getElementById('deviceEmpty').style.display = matched ? 'none' : 'block';
+    document.getElementById('deviceEmpty').hidden = !!matched;
+  }
+  query.oninput = filterRows;
+  filter.onchange = filterRows;
+  filterRows();
+  document.getElementById('reloadDevices').onclick = () => renderRoute();
   document.querySelectorAll('[data-act="enableDev"]').forEach(b => b.onclick = async () => {
     const tr = b.closest('tr');
     const tenantCode = tr.dataset.tenant, deviceId = tr.dataset.device;
     const ok = await confirmModal({
       title: '恢复设备',
-      message: '恢复后该设备可以重新登录并继续申请解密授权。是否继续？',
+      message: '恢复后设备可以重新登录。已有企业授权可能随之恢复，请先核对设备归属。',
       confirmText: '恢复'
     });
     if (!ok) return;
@@ -1702,7 +1856,7 @@ async function renderClients(){
     } catch (e) { toast(e.message, 'bad'); }
   });
   document.getElementById('footStatus').textContent =
-    '在线客户端 ' + online.length + ' · 待审批 ' + (d.pendingAuth || 0);
+    '设备 ' + devs.length + ' · 等待客户确认 ' + waiting;
 }
 
 function openKeyDrawer(code){
@@ -2155,6 +2309,7 @@ function confirmModal(opt){
         esc(opt.confirmText || '确认') + '</button>',
       width: 460
     });
+    layer.el.querySelector('[data-x]').onclick = () => { layer.close(); resolve(false); };
     layer.foot.querySelector('[data-d="no"]').onclick = () => { layer.close(); resolve(false); };
     layer.foot.querySelector('[data-d="yes"]').onclick = () => { layer.close(); resolve(true); };
     layer.el.onclick = (e) => { if (e.target === layer.el) { layer.close(); resolve(false); } };

@@ -37,7 +37,7 @@ export default function Login({ state, onDone }: Props) {
 
   const probe = async () => {
     setHealth("检测中…");
-    const r = await checkHealth();
+    const r = await checkHealth(server);
     setHealth(r.text);
   };
 
@@ -48,36 +48,25 @@ export default function Login({ state, onDone }: Props) {
           <div className="brand-mark large">PLM</div>
           <div>
             <h1>PLM 文件安全客户端</h1>
-            <p className="muted">本地加密 · 授权解密 · 设备绑定</p>
+            <p className="muted">文件在本机加解密，原件由你保管</p>
           </div>
         </div>
 
         {error ? <Alert tone="fail">{error}</Alert> : null}
 
-        <label className="field">
-          <span>Security Server 地址</span>
-          <input
-            value={server}
-            onChange={(e) => setServer(e.target.value)}
-            placeholder="http://localhost:18090"
-            autoComplete="off"
-          />
-        </label>
-
-        <div className="field-row">
-          <label className="field">
-            <span>企业编码</span>
-            <input value={tenant} onChange={(e) => setTenant(e.target.value)} placeholder="tenant-A" />
+        <details open={!p.server_url || !p.tenant_code || undefined}>
+          <summary>{p.tenant_code ? "连接设置 · " + tenant : "首次连接"}</summary>
+          <label className="field"><span>服务地址</span>
+            <input value={server} onChange={e => setServer(e.target.value)} autoComplete="off" placeholder="输入管理员提供的服务地址" />
           </label>
-          <label className="field">
-            <span>设备名称</span>
-            <input
-              value={deviceName}
-              onChange={(e) => setDeviceName(e.target.value)}
-              placeholder="默认使用计算机名"
-            />
+          <label className="field"><span>企业标识</span>
+            <input value={tenant} onChange={e => setTenant(e.target.value)} placeholder="输入企业标识" />
           </label>
-        </div>
+          <label className="field"><span>电脑名称（可选）</span>
+            <input value={deviceName} onChange={e => setDeviceName(e.target.value)} placeholder="默认使用计算机名" />
+          </label>
+          <button className="btn ghost" type="button" onClick={probe} disabled={busy}>测试连接</button>
+        </details>
 
         <label className="field">
           <span>用户名</span>
@@ -104,16 +93,12 @@ export default function Login({ state, onDone }: Props) {
           <button className="btn primary" type="submit" disabled={busy}>
             {busy ? <Spinner text="登录中" /> : "登录"}
           </button>
-          <button className="btn ghost" type="button" onClick={probe} disabled={busy}>
-            测试连接
-          </button>
         </div>
 
         {health ? <div className="muted small">{health}</div> : null}
 
         <p className="hint">
-          首次登录会自动在本机生成设备密钥并注册设备；私钥使用 Windows DPAPI 保护，不会上传到服务端。
-          {p.device_id ? ` 当前本机已注册设备 ${p.device_id}。` : ""}
+          首次登录请向管理员获取企业标识、用户名和密码。设备名称可以留空。
         </p>
       </form>
     </div>

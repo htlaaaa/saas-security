@@ -36,19 +36,20 @@
 ## 3. 两种加密模式（按 KEK 归属，文件级）
 
 > **决定加密模式的是文件使用哪一套 KEK，不是租户开关，也不是接入端。**
-> 用平台 KEK（OpenBao）加密 = 平台托管；用客户端 KEK 加密 = 客户自管。
-> 客户端持有本机 KEK，因此**客户端上传恒为客户自管**；服务端/PLM 明文通道恒为平台托管。
+> 用平台 KEK（OpenBao）加密 = 平台托管；用客户端 KEK 加密 = 客户自管（单机）；
+> 用企业共享 KEK 加密 = 模式二（企业共享，成员各自持有密钥包）。
+> 默认企业采用平台托管，上传时使用登录返回的企业策略。新托管文件默认本企业共享，历史文件保留原有范围。
 
-| 业务接口 | 平台托管 `SERVER_MANAGED` | 客户自管 `CLIENT_MANAGED` |
-|---|---|---|
-| 上传文件 | `POST /files/upload`（服务端加密） | `POST /files/upload-cipher`（客户端先加密） |
-| 下载密文 | `GET /files/{id}/download`，仅 ADMIN | 客户端可用（本地解密，也可导出 `.trd1`） |
-| 下载明文 | `POST /files/{id}/decrypt`，服务端直接解密 | 同一接口，但必须经客户端反向授权 |
-| KEK 管理 | Server / OpenBao | Security Client（本机 DPAPI） |
-| 解密授权 | 无需客户端审批 | 自动规则或人工审批 |
-| 客户端 | 不需要参与 | 必须在线参与授权 |
+| 业务接口 | 平台托管 `SERVER_MANAGED` | 客户自管 `CLIENT_MANAGED` | 企业共享 `SHARED_KEK`（模式二） |
+|---|---|---|---|
+| 上传文件 | `POST /files/upload`（服务端加密） | `POST /files/upload-cipher` | `POST /files/upload-cipher`（客户自管企业） |
+| 下载密文 | `GET /files/{id}/download`，仅 ADMIN | 客户端可用 | 客户端可用 |
+| 下载明文 | `POST /files/{id}/decrypt`，服务端直接解密 | 必须经客户端反向授权 | 客户端本地解密，服务端无法代解 |
+| KEK 管理 | Server / OpenBao | Security Client（本机 DPAPI） | 客户端生成，按成员公钥分发密钥包 |
+| 跨设备/跨成员解密 | 支持 | 不支持（KEK 绑定单机） | 支持（恢复私钥或管理员授权） |
+| 客户端 | 不需要参与 | 必须在线参与授权 | 不需要对方在线，本地解封 |
 
-同一租户可同时存在两类文件，解密路径一律以 `sec_file.key_mode` 为准。
+同一租户可同时存在三类文件，解密路径一律以 `sec_file.key_mode` 为准。
 
 ### 3.1 平台托管流程
 
@@ -72,11 +73,30 @@ PLM / 服务端 → POST /files/upload（明文，TLS 内）
 
 服务端**只存 KEK 元数据**（`sec_client_kek`），不存 KEK 明文；离线时立即返回 409，不排队、不绕过。
 
-### 3.3 模式边界
+### 3.3 企业共享 KEK 流程（模式二）
+
+```text
+启用：客户端生成共享 KEK（KEY-A，256 bit）
+  → 用本人公钥 RSA-OAEP 加密 KEY-A → 密钥包 → POST /keys/shared
+授权：管理员或已持有 KEK 的成员，用目标成员公钥加密同一把 KEY-A
+  → POST /keys/shared/envelopes（服务端只保存密文）
+
+上传：客户端解封自己的密钥包得到 KEY-A → 生成 DEK → TRD1 加密
+  → KEY-A 包装 DEK（sk1:<kekId>:<v>:nonce:ct）→ POST /files/upload-cipher
+下载：GET /files/{id}/wrapped-dek（校验文件授权 + 密钥包有效）
+  → 本机解封密钥包得到 KEY-A → 解包 DEK → 本地解密 + SHA-256
+换电脑：原私钥口令加密备份到服务端 → 新机 identity-restore 恢复原私钥 → 直接解密
+```
+
+服务端全程不接触 KEY-A、成员私钥与明文；`/files/{id}/decrypt` 对企业共享文件直接拒绝。
+
+### 3.4 模式边界
 
 - `sec_tenant.key_mode` 字段保留但**不参与任何通道校验**，仅历史兼容。
-- 客户端界面不提供“按托管模式明文上传”的入口；该能力只保留在服务端/PLM 通道。
+- 上传由企业策略决定。平台托管企业通过受保护连接交付原文件，服务端完成加密。
 - 托管文件不需要客户端参与；自管文件在客户端“授权中心”审批，服务端无权跳过。
+- 模式二文件不需要任何设备在线：成员持有密钥包即可本地解密；撤销只影响后续获取，
+  已获得的旧 KEK 与旧密文无法远程收回，需要强制收回时应改用独立密钥服务模式。
 
 ## 4. 密钥体系
 
@@ -88,11 +108,19 @@ PLM / 服务端 → POST /files/upload（明文，TLS 内）
 客户侧：Security Client
   └── 本机 KEK（DPAPI 保护，多版本链）
         └── 包装该客户端上传文件的 DEK
+
+模式二：Security Client（企业共享）
+  ├── 用户身份密钥对（RSA-2048）：公钥上传，私钥只在本机 DPAPI + 口令加密备份
+  └── 企业共享 KEK（KEY-A，服务端只存元数据）
+        ├── 每个成员一份密钥包 = RSA-OAEP(成员公钥, KEY-A)
+        └── 包装文件 DEK（sk1 信封，AAD 绑定 kekId + 版本）
 ```
 
 - DEK 仅内存存在，`Drop` 时 `zeroize`；数据库只保存 `wrapped_dek`。
-- 轮换：平台 KEK `transit/keys/<kek>/rotate`；客户端 KEK 生成新版本，旧文件仍用旧版本解密。
-- Rewrap：`transit/rewrap` 后校验再更新 `wrapped_dek/key_version`。
+- 模式二：共享 KEK 仅在客户端内存中出现并缓存 5 分钟，退出登录即清零；服务端无密钥材料。
+- 轮换：平台 KEK `transit/keys/<kek>/rotate`；客户端 KEK 生成新版本，旧文件仍用旧版本解密；
+  共享 KEK 轮换只给仍被授权的成员分发新版本，已撤销成员不会因轮换重新获得密钥。
+- Rewrap：`transit/rewrap` 后校验再更新 `wrapped_dek/key_version`；模式二不做服务端 Rewrap。
 - KEK 明文永不离开 OpenBao / 客户端本机。
 
 ## 5. TRD1 容器
@@ -111,9 +139,13 @@ magic "TRD1" | 版本 | 分块大小 | 明文长度 | 明文 SHA-256 | 元数据
 |---|---|
 | `sec_tenant` | 租户（编码、名称、状态；`key_mode` 仅历史兼容） |
 | `sec_kek` | 平台 KEK 引用（key_name、mount、版本、轮换时间、状态） |
-| `sec_file` | 元数据、TRD1 参数、`wrapped_dek`、`key_mode`、`client_kek_id/version`、SHA-256、版本 |
+| `sec_file` | 元数据、TRD1 参数、`wrapped_dek`、`key_mode`、`client_kek_id/version`、`shared_kek_id/version`、SHA-256、版本 |
 | `sec_file_authorization` | 用户对文件的下载/解密授权 |
 | `sec_client_kek` | 客户端 KEK 元数据（kekId、版本、设备、状态），**不含密钥材料** |
+| `sec_user_key` | 模式二用户身份公钥与指纹（私钥不上传） |
+| `sec_shared_kek` | 模式二企业共享 KEK 元数据（kekId、版本、状态），**不含密钥材料** |
+| `sec_kek_envelope` | 模式二每个成员一份的 KEK 密钥包（RSA-OAEP 密文） |
+| `sec_user_key_backup` | 模式二私钥的口令加密备份（PBKDF2 + AES-GCM 密文） |
 | `sec_client_session` | 客户端 WS 在线会话与心跳 |
 | `sec_client_auth_request` | 反向授权申请（PENDING/APPROVED/REJECTED/EXPIRED） |
 | `sec_user` / `sec_device` / `sec_session` | 客户端身份、设备公钥、会话 |
@@ -122,7 +154,8 @@ magic "TRD1" | 版本 | 分块大小 | 明文长度 | 明文 SHA-256 | 元数据
 | `sec_setting` | 平台设置键值 |
 
 迁移：V1 初始 12 表；V2 会话更新时间；V3 平台设置；V4 `file_version`；V5 平台级审计；
-V6 密钥模式与客户端通道（`key_mode`、`sec_client_*`）；V7 `sec_tenant.key_mode`（兼容保留）。
+V6 密钥模式与客户端通道（`key_mode`、`sec_client_*`）；V7 `sec_tenant.key_mode`（兼容保留）；
+V9 模式二（`sec_user_key`、`sec_shared_kek`、`sec_kek_envelope`、`sec_user_key_backup`、`sec_file.shared_kek_*`）。
 
 ## 7. 认证与隔离
 
@@ -150,6 +183,9 @@ V6 密钥模式与客户端通道（`key_mode`、`sec_client_*`）；V7 `sec_ten
 ## 10. 明确边界
 
 - 平台管理员可看全部密文与元数据，但无法读取 KEK 明文；自管文件明文必须经客户端授权。
+- 模式二文件服务端**完全没有**解密能力：既无 KEK，也无任何成员私钥；控制台解密会直接拒绝。
+- 模式二密钥包提前分发，撤销只能阻止后续获取，无法收回成员已获得的旧 KEK / 旧密文。
+- 模式二共享范围是租户级一把 KEK；如需按项目/文件库隔离，需扩展 KEK 的 scope 维度。
 - 控制台“解密测试/解密文件”会在服务端内存产生明文，仅管理员可用并留审计。
 - 客户端本地解密时明文只存在于客户端设备。
 - 未实现租户用户的管理端登录；租户用户通过客户端访问。

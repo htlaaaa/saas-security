@@ -55,6 +55,15 @@ impl Policy {
     pub fn decide(&self, requester: &str, op_type: &str) -> &'static str {
         let requester = requester.trim().to_uppercase();
         let op = op_type.trim().to_uppercase();
+        // 完整原件下载必须由客户确认，不按预览规则自动放行。
+        if matches!(requester.as_str(), "MEMBER" | "CONSOLE") {
+            return if op == "DOWNLOAD" && self.allowed_sources.iter()
+                .any(|s| s.trim().eq_ignore_ascii_case("PLM") || s.trim().eq_ignore_ascii_case(&requester)) {
+                "MANUAL"
+            } else {
+                "DENY"
+            };
+        }
         let allowed = self
             .allowed_sources
             .iter()
@@ -109,6 +118,8 @@ pub struct PendingAuth {
     pub requester: String,
     pub reason: String,
     pub expires_at: String,
+    #[serde(default)]
+    pub expires_at_ms: i64,
     pub received_ms: i64,
     #[serde(skip_serializing)]
     pub server_public_key: String,
@@ -237,7 +248,9 @@ impl ClientChannel {
     }
 
     pub fn status(&self) -> ChannelStatus {
-        let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        st.pending.retain(|p| p.expires_at_ms == 0 || p.expires_at_ms > now);
         let policy = self
             .policy
             .lock()
@@ -274,7 +287,9 @@ impl ClientChannel {
     /// 人工审批：批准时回传本次 DEK（服务端公钥包裹），拒绝只回传原因。
     pub fn decide(&self, request_id: &str, approve: bool, reason: &str) -> Result<()> {
         let pending = {
-            let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = now_ms();
+            st.pending.retain(|p| p.expires_at_ms == 0 || p.expires_at_ms > now);
             st.pending.iter().find(|p| p.request_id == request_id).cloned()
         };
         let Some(req) = pending else {
@@ -460,6 +475,8 @@ fn handle_message(inner: &Arc<Inner>, text: &str) {
                 requester: s_of(&v, "requester"),
                 reason: s_of(&v, "reason"),
                 expires_at: s_of(&v, "expiresAt"),
+                expires_at_ms: v.get("expiresInSeconds").and_then(|x| x.as_i64())
+                    .map(|ttl| now_ms().saturating_add(ttl.saturating_mul(1000))).unwrap_or(0),
                 received_ms: now_ms(),
                 server_public_key: s_of(&v, "serverPublicKey"),
                 kek_id: s_of(&v, "kekId"),

@@ -1,5 +1,9 @@
 # Security Platform V1 · API
 
+**[文件交换说明 · 本地另存密文、手动上传 PLM 和一次授权](PLM.md)**
+
+下文中的平台上传与托管流程适用于原平台文件。
+
 统一响应：
 
 ```json
@@ -113,19 +117,46 @@ X-Tenant-Id: <tenantCode>   // 文件相关接口；为空表示全部租户（�
 | POST | `/auth/login` | 设备签名登录，返回 `sessionToken` |
 | GET | `/auth/logout` | 注销会话 |
 | POST | `/files/upload` | **平台托管通道**：明文上传，服务端生成 DEK 并加密 |
-| POST | `/files/upload-cipher` | **客户自管通道**：客户端加密后上传密文 + Wrapped DEK |
-| GET | `/files` / `/files/{id}` | 文件列表 / 详情（本租户，含 `keyMode`） |
-| GET | `/files/{id}/download` | 下载密文：托管文件仅 ADMIN，自管文件需会话 |
-| POST | `/files/{id}/decrypt` | 下载明文：托管直接解密；自管触发客户端反向授权 |
-| GET | `/files/{id}/wrapped-dek` | 取 Wrapped DEK（仅自管且为 KEK 归属设备） |
+| POST | `/files/upload-cipher` | **本地加密通道**：客户端加密后上传密文 + Wrapped DEK（客户自管企业使用 `SHARED_KEK`） |
+| GET | `/files` / `/files/{id}` | 文件列表 / 详情（本租户，含 `keyMode`、`sharedKekId/Version`） |
+| GET | `/files/{id}/download` | 下载密文：托管文件仅 ADMIN，自管/共享文件需会话 |
+| POST | `/files/{id}/decrypt` | 下载明文：托管直接解密；自管触发反向授权；共享文件直接拒绝 |
+| GET | `/files/{id}/wrapped-dek` | 取 Wrapped DEK（自管限归属设备；共享限持有有效密钥包的成员） |
 | GET | `/crypto/transport-key` | 临时 RSA 传输公钥 |
 | POST | `/grants/request`、`/grants/exchange` | PLM/业务侧授权申请与换取 DEK |
 
 `upload-cipher` 必要头：`Authorization`、`X-Tenant-Id`、`X-File-Id`、`X-File-Name`、
-`X-Dek-Wrapped`、`X-Key-Mode: CLIENT_MANAGED`、`X-Client-Kek-Id`、`X-Client-Kek-Version`。
-服务端只保存密文与元数据，**不解包、不持有客户端 KEK**。
+`X-Dek-Wrapped`、`X-Key-Mode`。
 
-### 2.2 客户端通道
+- `X-Key-Mode: SHARED_KEK`（默认）：`X-Shared-Kek-Id`、`X-Shared-Kek-Version`；
+  `X-Dek-Wrapped` 形如 `sk1:<kekId>:<version>:<nonce_b64>:<ct_b64>`。
+- `X-Key-Mode: CLIENT_MANAGED`（历史单机）：`X-Client-Kek-Id`、`X-Client-Kek-Version`。
+
+服务端只保存密文与元数据，**不解包、不持有任何 KEK 或成员私钥**。
+
+### 2.2 模式二：用户公钥与企业共享密钥
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/keys/me` | 本账号身份公钥、备份状态、共享 KEK 与我自己的密钥包状态 |
+| POST | `/keys/me` | 首次登记账号公钥，不允许新设备覆盖原身份 |
+| GET/POST | `/keys/me/backup` | 取回/上传私钥的口令加密备份（PBKDF2-HMAC-SHA256 + AES-256-GCM 密文） |
+| GET | `/keys/members` | 租户成员、公钥指纹与该版本密钥包状态 |
+| POST | `/keys/shared` | 创建共享 KEK 版本并提交各成员密钥包（需管理员和恢复备份） |
+| POST | `/keys/shared/envelopes` | 为单个成员分发密钥包（ADMIN 或已持有该版本 KEK 的成员） |
+| POST | `/keys/shared/envelopes/{userId}/revoke` | 撤销该成员全部密钥包（仅 ADMIN，不能撤销自己） |
+
+| 方法 | 路径 | 企业自管设备与管理台交付（V10） |
+|---|---|---|
+| POST | `/keys/shared/activate` | 管理员沿用已有企业密钥启用自管 |
+| POST | `/keys/devices/join` | 为当前登录设备申请加入 |
+| POST | `/keys/devices/decide` | 管理员或本人旧设备确认或拒绝申请 |
+| GET | `/keys/devices/recipients` | 查询设备公钥用于密钥分发 |
+| POST | `/keys/deliveries/{id}` | 管理员拒绝或提交本次批准的明文，待办见 `/keys/me` 的 deliveries，重启失效 |
+
+密钥包是 `RSA-OAEP-SHA256(成员公钥, KEK)` 的密文；服务端没有任何私钥，无法将其还原为 KEK。
+
+### 2.3 客户端通道
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -137,18 +168,19 @@ X-Tenant-Id: <tenantCode>   // 文件相关接口；为空表示全部租户（�
 | GET | `/client/ws` | WebSocket（Bearer + `X-Device-Id`）：授权请求/决策、心跳 |
 | POST | `/client-events` | 解密结果审计上报 |
 
-### 2.3 分流规则
+### 2.4 分流规则
 
-| 动作 | 平台托管 | 客户自管 |
-|---|---|---|
-| 上传 | `/files/upload` | `/files/upload-cipher` |
-| 下载密文 | 仅 ADMIN | 客户端 |
-| 下载明文 | 服务端直接解密 | 客户端在线授权后解密 |
-| 客户端离线 | 不影响 | 409 `CLIENT_OFFLINE` |
+| 动作 | 平台托管 | 客户自管（单机） | 企业共享（模式二） |
+|---|---|---|---|
+| 上传 | `/files/upload` | `/files/upload-cipher` | `/files/upload-cipher`（默认） |
+| 下载密文 | 仅 ADMIN | 客户端 | 客户端 |
+| 下载明文 | 服务端直接解密 | 客户端在线授权后解密 | 客户端用密钥包本地解密 |
+| 客户端离线 | 不影响 | 409 `CLIENT_OFFLINE` | 不影响（无需对方在线） |
 
-模式以文件 `key_mode` 为准，不按租户或接入端强制；`sec_tenant.key_mode` 仅历史兼容。
+下载沿用文件原模式。企业自管时服务端拒绝明文上传。管理台下载企业自管文件需要管理员客户端在线批准并提交本次明文。
+普通客户端按登录返回的企业策略上传。默认平台托管时不需要个人密钥包。仅客户自管企业的团队文件需要相应版本密钥包。
 
-### 2.4 控制台客户端接口
+### 2.5 控制台客户端接口
 
 | 方法 | 路径 | 说明 |
 |---|---|---|

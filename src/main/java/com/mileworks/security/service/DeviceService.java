@@ -51,6 +51,9 @@ public class DeviceService {
             if ("DISABLED".equals(existing.getStatus())) {
                 throw Errors.biz(Errors.DEVICE_DISABLED, "设备已禁用");
             }
+            if (!user.getId().equals(existing.getUserId())) {
+                throw Errors.biz(Errors.DEVICE_MISMATCH, "当前设备身份属于其他账号，请切换 Windows 用户");
+            }
             return existing;
         }
 
@@ -67,7 +70,7 @@ public class DeviceService {
         d.setDeviceName(deviceName);
         d.setOsInfo(osInfo);
         d.setAppVersion(appVersion);
-        // dev 模式自动批准，生产默认 PENDING 需管理员审批
+        // 成员凭据验证成功后绑定新设备。
         d.setStatus("ACTIVE");
         d.setDelFlag(0);
         d.setCreateTime(LocalDateTime.now());

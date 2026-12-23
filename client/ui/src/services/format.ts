@@ -35,8 +35,10 @@ export function stageText(stage: string): string {
       return "本地加密";
     case "upload":
       return "上传密文";
+    case "approval":
+      return "等待客户批准";
     case "download":
-      return "下载密文";
+      return "下载中";
     case "decrypt":
       return "本地解密";
     default:
@@ -77,8 +79,9 @@ export function resultText(result: string): string {
 }
 
 export function keyModeText(mode: string): string {
-  if (mode === "CLIENT_MANAGED" || mode === "CUSTOMER") return "客户端托管";
-  return "服务端托管";
+  if (mode === "SHARED_KEK") return "团队密钥";
+  if (mode === "CLIENT_MANAGED" || mode === "CUSTOMER") return "本机审批";
+  return "平台托管";
 }
 
 /** 授权申请操作类型 */

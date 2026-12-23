@@ -90,9 +90,9 @@ export interface StateInfo {
   profile: Profile;
   home: string;
   version: string;
-  /** 租户级密钥模式（= tenant_mode，保留旧字段名兼容既有页面） */
+  /** 当前默认加密模式（= tenant_mode，保留旧字段名兼容既有页面） */
   key_mode: string;
-  /** SERVER_MANAGED / CLIENT_MANAGED，由服务端下发 */
+  /** SERVER_MANAGED / CLIENT_MANAGED / SHARED_KEK */
   tenant_mode?: string;
   device_protected_by_os: boolean;
   agent_protected_by_os: boolean;
@@ -103,6 +103,76 @@ export interface StateInfo {
   stats: OperationStats;
   channel?: ChannelStatus | null;
   client_kek?: KekInfo | null;
+  /** 模式二：本机私钥与服务端公钥状态 MATCH / CREATED / MISMATCH / UNKNOWN */
+  identity_state?: string;
+  /** 模式二：企业共享密钥状态（不含任何密钥材料） */
+  shared?: SharedStatus | null;
+}
+
+export interface SharedKekVersion {
+  version: number;
+  status: string;
+  createdBy?: string | null;
+  rotatedFromVersion?: number | null;
+  createdAt?: string | null;
+  envelopeCount?: number;
+}
+
+export interface SharedEnvelopeInfo {
+  version?: number;
+  status?: string;
+  keyFingerprint?: string;
+  kekId?: string;
+}
+
+export interface SharedKekInfo {
+  kekId: string | null;
+  activeVersion: number;
+  algorithm?: string;
+  versions: SharedKekVersion[];
+  enrolled: boolean;
+  myEnvelope?: SharedEnvelopeInfo | null;
+  myEnvelopes?: SharedEnvelopeInfo[];
+}
+
+export interface JoinRequest {
+  requestId: string;
+  username: string;
+  deviceName: string;
+  requestedAt: string;
+  fingerprint: string;
+}
+
+export interface SharedStatus {
+  deviceStatus: string;
+  requests: JoinRequest[];
+  plmRequests?: { id: string; fileId: string; fileName: string; actor: string; purpose: "PREVIEW" | "DOWNLOAD"; expires: number }[];
+  deliveries: { id: string; fileId: string; fileName: string; actor: string; expires: number }[];
+  tenantMode: string;
+  userId: string;
+  username: string;
+  role?: string | null;
+  localFingerprint: string;
+  protectedByOs: boolean;
+  serverFingerprint: string;
+  identityState: string;
+  hasBackup: boolean;
+  enrolled: boolean;
+  shared: SharedKekInfo;
+}
+
+export interface SharedMember {
+  userId: string;
+  username: string;
+  displayName?: string | null;
+  role: string;
+  status: string;
+  hasKey: boolean;
+  publicKey?: string | null;
+  fingerprint?: string | null;
+  keyVersion?: number | null;
+  hasEnvelope: boolean;
+  envelopeStatus: string;
 }
 
 export interface ConnectResult {
@@ -120,6 +190,9 @@ export interface ConnectResult {
 }
 
 export interface FileRow {
+  local_key_owner?: boolean | null;
+  uploaded_by_me?: boolean;
+  tenant_shared?: boolean;
   file_id: string;
   file_name: string;
   plain_size: number;
@@ -128,6 +201,8 @@ export interface FileRow {
   chunk_count: number;
   key_version: number;
   key_mode: string;
+  shared_kek_id?: string | null;
+  shared_kek_version?: number | null;
   created_at: string;
 }
 
@@ -198,6 +273,7 @@ export interface CacheInfo {
 }
 
 export interface UploadFileResult {
+  retryId?: string | null;
   path: string;
   file: string;
   ok: boolean;

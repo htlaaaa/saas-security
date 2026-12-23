@@ -24,6 +24,11 @@ public class TenantService {
     public static final String SERVER_MANAGED = "SERVER_MANAGED";
     /** 客户自管密钥：仅客户端持有 KEK，服务端取明文必须经客户端授权 */
     public static final String CLIENT_MANAGED = "CLIENT_MANAGED";
+    /**
+     * 模式二：企业共享 KEK。文件 DEK 由企业共享 KEK 包装，KEK 只存在于成员客户端的密钥包中，
+     * 服务端既无 KEK 也无任何成员私钥，密码学上无法解密。
+     */
+    public static final String SHARED_KEK = "SHARED_KEK";
 
     private final SecTenantMapper tenantMapper;
     private final SecKekMapper kekMapper;

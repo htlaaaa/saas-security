@@ -44,9 +44,9 @@ export function loadState(): Promise<StateInfo> {
   return api.stateInfo();
 }
 
-export async function checkHealth(): Promise<{ ok: boolean; text: string }> {
+export async function checkHealth(server?: string): Promise<{ ok: boolean; text: string }> {
   try {
-    const h = await api.health();
+    const h = await api.health(server === undefined ? undefined : normalizeServer(server));
     const status = String(h["status"] ?? "UP");
     const deps = h["dependencies"] as Record<string, unknown> | undefined;
     const detail = deps ? Object.entries(deps).map(([k, v]) => `${k}:${v}`).join(" / ") : "";

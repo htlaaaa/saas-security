@@ -109,6 +109,19 @@ public class ClientKekService {
         return mapper.selectList(q).stream().map(this::view).toList();
     }
 
+    public record KeyRef(String id, Integer version) {}
+
+    /** 文件列表只返回归属提示，不暴露其他设备标识，也不代替解密授权。 */
+    public Set<KeyRef> deviceKeys(String tenantId, String deviceId) {
+        return mapper.selectList(new LambdaQueryWrapper<SecClientKek>()
+                .select(SecClientKek::getKekId, SecClientKek::getKekVersion)
+                .eq(SecClientKek::getTenantId, tenantId)
+                .eq(SecClientKek::getDeviceId, deviceId)
+                .eq(SecClientKek::getDelFlag, 0))
+                .stream().map(k -> new KeyRef(k.getKekId(), k.getKekVersion()))
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
     /** 查询当前设备可用（ACTIVE）的 KEK 元数据，供上传时校验 */
     public SecClientKek requireActive(String tenantId, String deviceId, String kekId, int version) {
         SecClientKek k = mapper.selectOne(new LambdaQueryWrapper<SecClientKek>()

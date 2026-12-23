@@ -41,6 +41,7 @@ public class ConsoleRouter {
                                         .andRoute(POST("/{code}/status"), h::tenantStatus)
                                         .andRoute(GET("/{code}/users"), h::tenantUsers)
                                         .andRoute(POST("/{code}/users"), h::createTenantUser)
+                                        .andRoute(POST("/{code}/users/{userId}/password"), h::memberPassword)
                                         .andRoute(POST("/{code}/users/{userId}/status"), h::tenantUserStatus)
                                         .andRoute(POST("/{code}/devices/{deviceId}/enable"), h::enableDevice)
                                         .andRoute(POST("/{code}/key-mode"), h::keyMode)
@@ -53,6 +54,7 @@ public class ConsoleRouter {
                         .andRoute(POST("/files/batch-delete"), h::batchDeleteFiles)
                         .andNest(RequestPredicates.path("/files"),
                                 RouterFunctions.route(GET("/{fileId}"), h::fileDetail)
+                                        .andRoute(POST("/{fileId}/sharing"), h::shareFile)
                                         .andRoute(GET("/{fileId}/download"), h::download)
                                         .andRoute(GET("/{fileId}/cipher"), h::cipher)
                                         .andRoute(DELETE("/{fileId}"), h::deleteFile))

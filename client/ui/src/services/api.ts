@@ -17,6 +17,8 @@ import type {
   AuthPolicy,
   ChannelStatus,
   KekInfo,
+  SharedMember,
+  SharedStatus,
 } from "./types";
 
 export const api = {
@@ -32,7 +34,7 @@ export const api = {
 
   logout: () => invoke<void>("logout"),
 
-  health: () => invoke<Record<string, unknown>>("health"),
+  health: (server?: string) => invoke<Record<string, unknown>>("health", { server }),
 
   listFiles: (page = 1, size = 200, query = "") =>
     invoke<FileRow[]>("list_files", { page, size, query }),
@@ -51,8 +53,10 @@ export const api = {
 
   pendingUploads: () => invoke<PendingUploadInfo[]>("pending_uploads"),
 
-  downloadFile: (taskId: string, fileId: string, outPath: string) =>
-    invoke<DownloadResult>("download_file", { taskId, fileId, outPath }),
+  setSharing: (fileId: string, shared: boolean) => invoke<void>("set_file_sharing", { fileId, shared }),
+
+  downloadFile: (taskId: string, fileId: string, outPath: string, requestApproval = false) =>
+    invoke<DownloadResult>("download_file", { taskId, fileId, outPath, requestApproval }),
 
   downloadCipher: (fileId: string, outPath: string) =>
     invoke<{ status: string; size: number; out_path: string }>("download_cipher", { fileId, outPath }),
@@ -118,6 +122,45 @@ export const api = {
 
   /** 租户密钥模式（只读：由服务端下发，客户端不可修改） */
   tenantModeGet: () => invoke<string>("key_mode_get"),
+
+  // ---------- 模式二：企业共享 KEK ----------
+  portableFile: (src: string, dest: string, decrypt: boolean) =>
+    invoke<void>("portable_file", { src, dest, decrypt }),
+  decidePlm: (requestId: string, fileId: string, approve: boolean) =>
+    invoke<void>("decide_plm", { requestId, fileId, approve }),
+  deliver: (requestId: string, fileId: string, approve: boolean) =>
+    invoke<void>("deliver_to_console", { requestId, fileId, approve }),
+  joinTeam: () => invoke<void>("join_team_device"),
+  decideTeam: (requestId: string, fingerprint: string, approve: boolean) =>
+    invoke<void>("decide_team_device", { requestId, fingerprint, approve }),
+  sharedKeyStatus: () => invoke<SharedStatus>("shared_key_status"),
+
+  sharedKeyEnable: () =>
+    invoke<{ status: string; message?: string; kekId?: string }>("shared_key_enable"),
+
+  sharedKeyMembers: () =>
+    invoke<{ total: number; records: SharedMember[] }>("shared_key_members"),
+
+  sharedKeyGrant: (userId: string) =>
+    invoke<{ status: string; message?: string }>("shared_key_grant", { userId }),
+
+  sharedKeyRevoke: (userId: string) =>
+    invoke<{ status: string; message?: string }>("shared_key_revoke", { userId }),
+
+  sharedKeyRotate: () =>
+    invoke<{ status: string; kekVersion?: number; distributed?: number; skipped?: number; message?: string }>(
+      "shared_key_rotate",
+    ),
+
+  identityBackup: (passphrase: string) =>
+    invoke<{ status: string; message?: string }>("identity_backup", { passphrase }),
+
+  identityRestore: (passphrase: string) =>
+    invoke<{ status: string; fingerprint?: string; message?: string }>("identity_restore", {
+      passphrase,
+    }),
+
+  identitySync: () => invoke<{ state: string }>("identity_sync"),
 };
 
 /** 订阅 Rust 侧任务进度（加密/上传/下载/解密）。 */

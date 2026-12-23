@@ -26,6 +26,9 @@ pub enum KeyMode {
     ServerManaged,
     #[serde(rename = "CLIENT_MANAGED")]
     ClientManaged,
+    /// 模式二：企业共享 KEK（成员各自持有密钥包，跨设备可解）
+    #[serde(rename = "SHARED_KEK")]
+    SharedKek,
 }
 
 impl KeyMode {
@@ -33,6 +36,7 @@ impl KeyMode {
         match self {
             KeyMode::ServerManaged => "SERVER_MANAGED",
             KeyMode::ClientManaged => "CLIENT_MANAGED",
+            KeyMode::SharedKek => "SHARED_KEK",
         }
     }
 
@@ -41,6 +45,7 @@ impl KeyMode {
         match s.trim().to_ascii_uppercase().as_str() {
             "SERVER_MANAGED" | "PLATFORM" => Some(KeyMode::ServerManaged),
             "CLIENT_MANAGED" | "CUSTOMER" => Some(KeyMode::ClientManaged),
+            "SHARED_KEK" => Some(KeyMode::SharedKek),
             _ => None,
         }
     }
@@ -62,6 +67,9 @@ pub struct WrappedKey {
     pub header_name: String,
     pub header_value: String,
     pub key_ref: String,
+    /// 包装 DEK 所用 KEK 的编号与版本（服务端据此校验归属；平台托管为空）
+    pub kek_id: String,
+    pub kek_version: u32,
 }
 
 /// 明文 DEK 的内存载体：离开作用域即清零，不实现序列化、不落盘。
@@ -239,6 +247,8 @@ impl KeyProvider for PlatformKeyProvider {
             header_name: "X-Dek-Wrapped".to_string(),
             header_value: base64_encode(&wrapped),
             key_ref,
+            kek_id: String::new(),
+            kek_version: 0,
         })
     }
 
@@ -349,14 +359,21 @@ impl KeyProvider for ClientManagedKeyProvider {
     }
 
     fn wrap_dek(&self, _api: &Api, dek: &[u8], _ctx: &KeyContext) -> Result<WrappedKey> {
-        let (envelope, key_ref) = self.with_kek(|k| {
-            Ok((k.wrap_active(dek)?, format!("{}v{}", k.kek_id(), k.active_version())))
+        let (envelope, key_ref, kek_id, version) = self.with_kek(|k| {
+            Ok((
+                k.wrap_active(dek)?,
+                format!("{}v{}", k.kek_id(), k.active_version()),
+                k.kek_id().to_string(),
+                k.active_version(),
+            ))
         })?;
         Ok(WrappedKey {
             mode: KeyMode::ClientManaged,
             header_name: "X-Dek-Wrapped".to_string(),
             header_value: envelope,
             key_ref,
+            kek_id,
+            kek_version: version,
         })
     }
 

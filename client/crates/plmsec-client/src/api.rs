@@ -123,6 +123,36 @@ impl Api {
         self.parse(status, &body)
     }
 
+    pub(crate) fn cipher_stream(&self, file_id: &str) -> Result<reqwest::blocking::Response> {
+        let response = self.req_stream(reqwest::Method::GET, &format!("/api/v1/files/{file_id}/download")).send()?;
+        let status = response.status();
+        if !status.is_success() {
+            self.parse(status, &response.bytes()?)?;
+            return Err(ClientError::Format("无法读取密文".into()));
+        }
+        Ok(response)
+    }
+
+    pub(crate) fn plm_cipher(&self, id: &str) -> Result<reqwest::blocking::Response> {
+        let response = self.req_stream(reqwest::Method::GET, &format!("/api/v1/keys/deliveries/{id}/cipher")).send()?;
+        if !response.status().is_success() {
+            self.parse(response.status(), &response.bytes()?)?;
+            return Err(ClientError::Format("申请已失效".into()));
+        }
+        Ok(response)
+    }
+
+    pub(crate) fn deliver(&self, id: &str, file: &str, body: Option<Vec<u8>>) -> Result<()> {
+        let decision = if body.is_some() { "APPROVE" } else { "REJECT" };
+        let response = self.req_stream(reqwest::Method::POST, &format!("/api/v1/keys/deliveries/{id}"))
+            .header("X-Decision", decision)
+            .header("X-File-Id", file)
+            .header("Content-Type", "application/octet-stream")
+            .body(body.unwrap_or_default()).send()?;
+        self.parse(response.status(), &response.bytes()?)?;
+        Ok(())
+    }
+
     pub fn post(&self, path: &str, body: &Value) -> Result<Value> {
         let resp = self.req(reqwest::Method::POST, path).json(body).send()?;
         let status = resp.status();
@@ -465,5 +495,81 @@ impl Api {
     /// 本设备的反向授权历史（服务端记录，不含密钥材料）。
     pub fn client_auth_requests(&self) -> Result<Value> {
         self.get("/api/v1/client/auth-requests")
+    }
+
+    // ---------- 模式二：用户公钥 / 企业共享 KEK / 密钥包 ----------
+
+    /// 当前账号模式二状态：身份公钥、私钥备份状态、共享 KEK 与我自己的密钥包。
+    pub fn keys_me(&self) -> Result<Value> {
+        self.get("/api/v1/keys/me")
+    }
+
+    /// 登记本机用户公钥（只上传公钥）。
+    pub fn register_user_key(&self, public_key_b64: &str) -> Result<Value> {
+        self.post(
+            "/api/v1/keys/me",
+            &json!({ "publicKey": public_key_b64, "algorithm": "RSA-OAEP-SHA256" }),
+        )
+    }
+
+    pub fn keys_backup_get(&self) -> Result<Value> {
+        self.get("/api/v1/keys/me/backup")
+    }
+
+    /// 上传口令加密后的私钥备份（服务端无法解开）。
+    pub fn keys_backup_put(&self, blob_b64: &str, iterations: u32, key_version: u32) -> Result<Value> {
+        self.post(
+            "/api/v1/keys/me/backup",
+            &json!({
+                "blob": blob_b64,
+                "kdf": "PBKDF2-HMAC-SHA256",
+                "iterations": iterations,
+                "keyVersion": key_version,
+            }),
+        )
+    }
+
+    pub fn keys_members(&self) -> Result<Value> {
+        self.get("/api/v1/keys/members")
+    }
+
+    /// 创建共享 KEK 版本并提交各成员密钥包（首次启用或轮换）。
+    pub fn shared_create(&self, kek_id: &str, version: u32, envelopes: Value) -> Result<Value> {
+        self.post(
+            "/api/v1/keys/shared",
+            &json!({
+                "kekId": kek_id,
+                "kekVersion": version,
+                "algorithm": "AES-256-GCM",
+                "envelopes": envelopes,
+            }),
+        )
+    }
+
+    /// 管理员为单个成员分发密钥包。
+    pub fn shared_grant(
+        &self,
+        user_id: &str,
+        version: u32,
+        envelope_b64: &str,
+        fingerprint: &str,
+    ) -> Result<Value> {
+        self.post(
+            "/api/v1/keys/shared/envelopes",
+            &json!({
+                "userId": user_id,
+                "kekVersion": version,
+                "envelope": envelope_b64,
+                "keyFingerprint": fingerprint,
+            }),
+        )
+    }
+
+    /// 撤销成员的企业共享密钥授权。
+    pub fn shared_revoke(&self, user_id: &str) -> Result<Value> {
+        self.post(
+            &format!("/api/v1/keys/shared/envelopes/{user_id}/revoke"),
+            &json!({}),
+        )
     }
 }

@@ -263,9 +263,18 @@ public class ConsoleHandler {
                     ConsoleSessionService.ConsoleSession s = auth(req);
                     return R.ok(console.createUser(req.pathVariable("code"),
                             str(body, "username"), str(body, "displayName"),
-                            str(body, "email"), str(body, "role"), actor(s)));
+                            str(body, "email"), str(body, "role"), str(body, "password"), actor(s)));
                 }).subscribeOn(Schedulers.boundedElastic())).flatMap(this::ok)
                 .onErrorResume(this::handleError);
+    }
+
+    public Mono<ServerResponse> memberPassword(ServerRequest req) {
+        return req.bodyToMono(Map.class).defaultIfEmpty(Map.of())
+                .flatMap(body -> Mono.fromCallable(() -> {
+                    ConsoleSessionService.ConsoleSession s = auth(req);
+                    return R.ok(console.setMemberPassword(req.pathVariable("code"), req.pathVariable("userId"),
+                            str(body, "password"), actor(s)));
+                }).subscribeOn(Schedulers.boundedElastic())).flatMap(this::ok).onErrorResume(this::handleError);
     }
 
     public Mono<ServerResponse> tenantUserStatus(ServerRequest req) {
@@ -353,11 +362,20 @@ public class ConsoleHandler {
     }
 
     /** 下载并自动解密：返回原始文件，响应头携带真实执行结果 */
+    public Mono<ServerResponse> shareFile(ServerRequest req) {
+        return req.bodyToMono(Map.class).defaultIfEmpty(Map.of()).flatMap(body -> Mono.fromCallable(() -> {
+            ConsoleSessionService.ConsoleSession s = auth(req);
+            if (!(body.get("shared") instanceof Boolean shared)) throw Errors.biz(Errors.BAD_REQUEST, "请选择共享范围");
+            return R.ok(console.shareConsoleFile(tenant(req), req.pathVariable("fileId"), shared, actor(s)));
+        }).subscribeOn(Schedulers.boundedElastic())).flatMap(this::ok).onErrorResume(this::handleError);
+    }
+
     public Mono<ServerResponse> download(ServerRequest req) {
         return Mono.fromCallable(() -> {
             ConsoleSessionService.ConsoleSession s = auth(req);
             ConsoleService.DecryptResult r = console.decrypt(tenant(req),
                     req.pathVariable("fileId"), actor(s));
+            auth(req);
             return ResponseEntity.ok()
                     .contentType(MediaType.APPLICATION_OCTET_STREAM)
                     .header(HttpHeaders.CONTENT_DISPOSITION, contentDisposition(r.fileName()))
@@ -590,9 +608,10 @@ public class ConsoleHandler {
     private HttpStatus statusOf(int code) {
         if (code == 40001 || code == 40002) return HttpStatus.BAD_REQUEST;
         if (code == 40101 || code == 40102 || code == 40103) return HttpStatus.UNAUTHORIZED;
-        if (code >= 40301 && code <= 40305) return HttpStatus.FORBIDDEN;
+        if (code >= 40301 && code <= 40307) return HttpStatus.FORBIDDEN;
+        if (code == Errors.AUTH_TIMEOUT) return HttpStatus.REQUEST_TIMEOUT;
         if (code == 40401) return HttpStatus.NOT_FOUND;
-        if (code == 40901) return HttpStatus.CONFLICT;
+        if (code >= 40901 && code <= 40903) return HttpStatus.CONFLICT;
         if (code == 41301) return HttpStatus.PAYLOAD_TOO_LARGE;
         if (code == 50301) return HttpStatus.SERVICE_UNAVAILABLE;
         return HttpStatus.INTERNAL_SERVER_ERROR;

@@ -49,9 +49,19 @@ public class AdminHandler {
         this.audit = audit;
     }
 
+    private SessionService.Session requireAdmin(ServerRequest request) {
+        SessionService.Session session = sessions.require(bearer(request));
+        SecUser member = userMapper.selectById(session.userId());
+        if (member == null || !session.tenantId().equals(member.getTenantId())
+                || !"ADMIN".equals(member.getRole()) || !"ACTIVE".equals(member.getStatus())) {
+            throw Errors.biz(Errors.NO_PERMISSION, "需要企业管理员权限");
+        }
+        return session;
+    }
+
     public Mono<ServerResponse> auditList(ServerRequest req) {
         return Mono.fromCallable(() -> {
-            SessionService.Session s = sessions.require(bearer(req));
+            SessionService.Session s = requireAdmin(req);
             long page = p(req, "page", 1), size = p(req, "size", 50);
             LambdaQueryWrapper<SecAuditLog> q = new LambdaQueryWrapper<SecAuditLog>()
                     .eq(SecAuditLog::getTenantId, s.tenantId());
@@ -80,7 +90,7 @@ public class AdminHandler {
 
     public Mono<ServerResponse> users(ServerRequest req) {
         return Mono.fromCallable(() -> {
-            SessionService.Session s = sessions.require(bearer(req));
+            SessionService.Session s = requireAdmin(req);
             List<SecUser> list = userMapper.selectList(new LambdaQueryWrapper<SecUser>()
                     .eq(SecUser::getTenantId, s.tenantId()).eq(SecUser::getDelFlag, 0));
             list.forEach(u -> u.setEmail(u.getEmail()));
@@ -91,7 +101,7 @@ public class AdminHandler {
 
     public Mono<ServerResponse> authorizations(ServerRequest req) {
         return Mono.fromCallable(() -> {
-            SessionService.Session s = sessions.require(bearer(req));
+            SessionService.Session s = requireAdmin(req);
             LambdaQueryWrapper<SecFileAuthorization> q = new LambdaQueryWrapper<SecFileAuthorization>()
                     .eq(SecFileAuthorization::getTenantId, s.tenantId())
                     .eq(SecFileAuthorization::getDelFlag, 0);
@@ -104,7 +114,7 @@ public class AdminHandler {
 
     public Mono<ServerResponse> grant(ServerRequest req) {
         return req.bodyToMono(Map.class).flatMap(body -> Mono.fromCallable(() -> {
-            SessionService.Session s = sessions.require(bearer(req));
+            SessionService.Session s = requireAdmin(req);
             String uid = req.pathVariable("uid");
             SecFileAuthorization a = authzMapper.selectOne(new LambdaQueryWrapper<SecFileAuthorization>()
                     .eq(SecFileAuthorization::getTenantId, s.tenantId())
@@ -132,7 +142,7 @@ public class AdminHandler {
 
     public Mono<ServerResponse> requests(ServerRequest req) {
         return Mono.fromCallable(() -> {
-            SessionService.Session s = sessions.require(bearer(req));
+            SessionService.Session s = requireAdmin(req);
             return R.ok(grants.listRequests(s.tenantId(), req.queryParam("status").orElse(null)));
         }).subscribeOn(Schedulers.boundedElastic()).flatMap(this::ok)
                 .onErrorResume(this::handleError);
@@ -140,7 +150,7 @@ public class AdminHandler {
 
     public Mono<ServerResponse> approve(ServerRequest req) {
         return req.bodyToMono(Map.class).flatMap(body -> Mono.fromCallable(() -> {
-            SessionService.Session s = sessions.require(bearer(req));
+            SessionService.Session s = requireAdmin(req);
             grants.approve(s.tenantId(), req.pathVariable("no"), s.userId(),
                     str(body, "comment"), intVal(body, "expireMinutes", 30));
             audit.record(s.tenantId(), "DECRYPT_APPROVE", "OK", s.userId(), null, s.deviceId(),
@@ -152,7 +162,7 @@ public class AdminHandler {
 
     public Mono<ServerResponse> reject(ServerRequest req) {
         return req.bodyToMono(Map.class).flatMap(body -> Mono.fromCallable(() -> {
-            SessionService.Session s = sessions.require(bearer(req));
+            SessionService.Session s = requireAdmin(req);
             grants.reject(s.tenantId(), req.pathVariable("no"), s.userId(), str(body, "reason"));
             return R.ok(Map.of("status", "REJECTED"));
         }).subscribeOn(Schedulers.boundedElastic())).flatMap(this::ok)
@@ -161,7 +171,7 @@ public class AdminHandler {
 
     public Mono<ServerResponse> dashboard(ServerRequest req) {
         return Mono.fromCallable(() -> {
-            SessionService.Session s = sessions.require(bearer(req));
+            SessionService.Session s = requireAdmin(req);
             long files = auditMapper.selectCount(new LambdaQueryWrapper<SecAuditLog>()
                     .eq(SecAuditLog::getTenantId, s.tenantId()).eq(SecAuditLog::getOperation, "UPLOAD"));
             long grantsOk = auditMapper.selectCount(new LambdaQueryWrapper<SecAuditLog>()

@@ -59,22 +59,59 @@ pub struct KekInfo {
 
 /// 本机 KEK 管理器。
 pub struct ClientKek {
+    path: PathBuf,
     data: KekFile,
     protected_by_os: bool,
 }
 
 impl ClientKek {
-    fn path() -> Result<PathBuf> {
-        Ok(ensure_home()?.join("clientkek.bin"))
+    pub fn backup_path_default(&self) -> PathBuf {
+        self.path.with_extension("backup.bin")
     }
 
-    pub fn backup_path_default() -> Result<PathBuf> {
-        Ok(ensure_home()?.join("clientkek.backup.bin"))
+    /// 只在服务端确认当前设备拥有该密钥后，复制旧版单文件密钥。
+    pub fn for_device(device: &str, registered: &[String]) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let scope = format!("{:x}", Sha256::digest(device.as_bytes()));
+        Self::select_for_device(&ensure_home()?, &scope, registered)
     }
 
-    /// 首次使用时生成 KEK（版本 1）；之后加载已有版本链。
-    pub fn load_or_create() -> Result<Self> {
-        let path = Self::path()?;
+    fn select_for_device(home: &Path, scope: &str, registered: &[String]) -> Result<Self> {
+        let path = home.join(format!("clientkek-{scope}.bin"));
+        if registered.is_empty() {
+            return Self::load_at(path);
+        }
+        // 旧版可能已把另一设备的备份写到当前路径。保留两份原件，独立保存找回的密钥链。
+        let recovered = path.with_extension("recovered.bin");
+        for candidate in [
+            path.clone(), recovered.clone(), path.with_extension("before-restore.bin"),
+            path.with_extension("backup.bin"), home.join("clientkek.bin"),
+            home.join("clientkek.before-restore.bin"),
+        ] {
+            if !candidate.is_file() { continue; }
+            let Ok(mut key) = Self::load_at(candidate) else { continue };
+            if !registered.iter().any(|id| id == key.kek_id()) { continue; }
+            if key.path != path && key.path != recovered {
+                key.path = if !path.exists() { path.clone() } else { recovered.clone() };
+                if key.path.exists() { continue; }
+                key.persist()?;
+            }
+            return Ok(key);
+        }
+        // 旧单机密钥不可用时，不创建替代密钥，也不阻断企业模式登录。
+        Ok(Self::unavailable(recovered))
+    }
+
+    fn unavailable(path: PathBuf) -> Self {
+        Self { path, data: KekFile::default(), protected_by_os: dpapi::OS_PROTECTED }
+    }
+
+    pub(crate) fn mark_unavailable(&mut self) {
+        self.data = KekFile::default();
+        self.path = self.path.with_extension("recovered.bin");
+    }
+
+    fn load_at(path: PathBuf) -> Result<Self> {
         if path.exists() {
             let raw = fs::read(&path)?;
             let plain = dpapi::unprotect(&raw)?;
@@ -83,9 +120,19 @@ impl ClientKek {
             if data.kek_id.is_empty() || data.records.is_empty() {
                 return Err(ClientError::Key("本机 KEK 文件不完整".into()));
             }
-            return Ok(Self { data, protected_by_os: dpapi::OS_PROTECTED });
+            return Ok(Self { path, data, protected_by_os: dpapi::OS_PROTECTED });
         }
 
+        let kek = Self::fresh(path);
+        kek.persist()?;
+        Ok(kek)
+    }
+
+    pub(crate) fn disconnected() -> Self {
+        Self::unavailable(PathBuf::new())
+    }
+
+    fn fresh(path: PathBuf) -> Self {
         let mut material = [0u8; KEK_LEN];
         {
             use rand::RngCore;
@@ -102,13 +149,11 @@ impl ClientKek {
                 rotated_from: None,
             }],
         };
-        let kek = Self { data, protected_by_os: dpapi::OS_PROTECTED };
-        kek.persist()?;
-        Ok(kek)
+        Self { path, data, protected_by_os: dpapi::OS_PROTECTED }
     }
 
     fn persist(&self) -> Result<()> {
-        let path = Self::path()?;
+        let path = &self.path;
         let plain = serde_json::to_vec(&self.data)
             .map_err(|e| ClientError::Key(format!("KEK 文件序列化失败: {e}")))?;
         let wrapped = dpapi::protect(&plain)?;
@@ -153,6 +198,9 @@ impl ClientKek {
 
     /// 轮换：新增一个版本并设为 ACTIVE，旧 ACTIVE 版本转为 RETIRED（仍可解历史文件）。
     pub fn rotate(&mut self) -> Result<u32> {
+        if self.kek_id().is_empty() {
+            return Err(ClientError::Key("本机旧密钥不可用，请先恢复本设备的备份".into()));
+        }
         let from = self.data.active_version;
         let next = self
             .data
@@ -296,7 +344,7 @@ impl ClientKek {
 
     /// 备份：把 DPAPI 密文复制到指定路径（同一 Windows 用户才可恢复）。
     pub fn backup(&self, dest: &Path) -> Result<()> {
-        let src = Self::path()?;
+        let src = &self.path;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -305,7 +353,7 @@ impl ClientKek {
     }
 
     /// 恢复：校验备份可被当前 Windows 用户解开后再覆盖，避免写坏现有密钥链。
-    pub fn restore(&mut self, src: &Path) -> Result<()> {
+    pub fn restore(&mut self, src: &Path, registered: &[String]) -> Result<()> {
         if !src.is_file() {
             return Err(ClientError::Config("备份文件不存在".into()));
         }
@@ -317,14 +365,23 @@ impl ClientKek {
         if data.kek_id.is_empty() || data.records.is_empty() {
             return Err(ClientError::Key("备份内容不完整".into()));
         }
+        if !registered.contains(&data.kek_id) || (!self.kek_id().is_empty() && self.kek_id() != data.kek_id) {
+            return Err(ClientError::Key("此备份不属于当前设备，已保留原密钥。换机请在「企业与设备」申请授权。".into()));
+        }
+        if self.data.records.iter().any(|old| !data.records.iter().any(|r| {
+            r.version == old.version && r.material == old.material && r.status == old.status
+        })) {
+            return Err(ClientError::Key("备份过旧或与当前密钥不一致，已取消恢复".into()));
+        }
         // 先备份当前状态，再落盘新内容
-        let current = Self::path()?;
+        let current = &self.path;
         if current.exists() {
             let keep = current.with_extension("before-restore.bin");
-            let _ = fs::copy(&current, keep);
+            fs::copy(current, keep)?;
         }
-        self.data = data;
-        self.persist()?;
+        let restored = Self { data, path: current.clone(), protected_by_os: dpapi::OS_PROTECTED };
+        restored.persist()?;
+        *self = restored;
         Ok(())
     }
 }

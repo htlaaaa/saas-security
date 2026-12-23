@@ -19,8 +19,17 @@ fn usage() -> ! {
   plmsec-cli rotate-key
   plmsec-cli clear-cache
   plmsec-cli sha256 <file>
+  plmsec-cli share <fileId> [on|off]
   plmsec-cli reregister <password>
-  plmsec-cli disable-device <deviceId> [reason]",
+  plmsec-cli disable-device <deviceId> [reason]
+  plmsec-cli shared-status
+  plmsec-cli shared-enable
+  plmsec-cli shared-members
+  plmsec-cli shared-grant <userId>
+  plmsec-cli shared-revoke <userId>
+  plmsec-cli shared-rotate
+  plmsec-cli identity-backup <passphrase>
+  plmsec-cli identity-restore <passphrase>",
         env!("CARGO_PKG_VERSION")
     );
     std::process::exit(2);
@@ -30,6 +39,14 @@ fn need(args: &[String], n: usize) {
     if args.len() < n {
         usage();
     }
+}
+
+/// 读取本机已保存的会话并构造客户端（需先 connect）。
+fn connected_client() -> plmsec_client::Result<Client> {
+    let profile = Profile::load().ok_or(plmsec_client::ClientError::Config(
+        "未连接，请先执行 connect".into(),
+    ))?;
+    Client::new(profile)
 }
 
 fn j<T: serde::Serialize>(v: &T) {
@@ -147,15 +164,65 @@ fn run(args: &[String]) -> plmsec_client::Result<()> {
             j(&serde_json::json!({"ok": true, "sha256": h}));
             Ok(())
         }
+        "share" => {
+            need(args, 3);
+            let client = connected_client()?;
+            let on = args.get(3).map(|s| s != "off").unwrap_or(true);
+            client.set_sharing(&args[2], on)?;
+            j(&serde_json::json!({"ok": true, "fileId": args[2], "shared": on}));
+            Ok(())
+        }
         "disable-device" => {
             need(args, 3);
-            let profile = Profile::load().ok_or(plmsec_client::ClientError::Config(
-                "未连接，请先执行 connect".into(),
-            ))?;
-            let client = Client::new(profile)?;
+            let client = connected_client()?;
             let reason = args.get(3).cloned().unwrap_or_else(|| "客户端吊销".into());
             client.disable_device(&args[2], &reason)?;
             j(&serde_json::json!({"ok": true, "disabled": args[2]}));
+            Ok(())
+        }
+        // ---------- 模式二：企业共享 KEK ----------
+        "shared-status" => {
+            let client = connected_client()?;
+            j(&serde_json::json!({"ok": true, "status": client.shared_status()?}));
+            Ok(())
+        }
+        "shared-enable" => {
+            let client = connected_client()?;
+            j(&serde_json::json!({"ok": true, "result": client.shared_enable()?}));
+            Ok(())
+        }
+        "shared-members" => {
+            let client = connected_client()?;
+            j(&serde_json::json!({"ok": true, "members": client.shared_members()?}));
+            Ok(())
+        }
+        "shared-grant" => {
+            need(args, 3);
+            let client = connected_client()?;
+            j(&serde_json::json!({"ok": true, "result": client.shared_grant(&args[2])?}));
+            Ok(())
+        }
+        "shared-revoke" => {
+            need(args, 3);
+            let client = connected_client()?;
+            j(&serde_json::json!({"ok": true, "result": client.shared_revoke(&args[2])?}));
+            Ok(())
+        }
+        "shared-rotate" => {
+            let client = connected_client()?;
+            j(&serde_json::json!({"ok": true, "result": client.shared_rotate()?}));
+            Ok(())
+        }
+        "identity-backup" => {
+            need(args, 3);
+            let client = connected_client()?;
+            j(&serde_json::json!({"ok": true, "result": client.identity_backup(&args[2])?}));
+            Ok(())
+        }
+        "identity-restore" => {
+            need(args, 3);
+            let client = connected_client()?;
+            j(&serde_json::json!({"ok": true, "result": client.identity_restore(&args[2])?}));
             Ok(())
         }
         "reregister" => {

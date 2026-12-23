@@ -44,6 +44,8 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Profile {
+    #[serde(default)]
+    pub tenant_mode: String,
     pub server_url: String,
     pub tenant_code: String,
     pub username: String,
@@ -82,10 +84,27 @@ impl Profile {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SessionState {
+    #[serde(default)]
+    pub server_url: String,
     pub token: String,
     pub user_id: String,
     pub device_id: String,
     pub expires_at_ms: i64,
+    /// 会话所属账号（tenant-username）；旧版本无此字段，视为不属于任何账号
+    #[serde(default)]
+    pub account: String,
+}
+
+/// 账号作用域：设备密钥、用户身份密钥、会话都按「租户-账号」隔离，
+/// 避免在一台电脑切换账号时复用上一账号的设备身份导致 40306。
+pub fn account_scope(tenant: &str, username: &str) -> String {
+    sanitize_scope(&format!("{}-{}", tenant.trim(), username.trim()))
+}
+
+fn sanitize_scope(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .collect()
 }
 
 impl SessionState {
@@ -116,6 +135,11 @@ impl SessionState {
         let now = now_ms();
         !self.token.is_empty() && self.expires_at_ms > now + 30_000
     }
+
+    /// 会话必须属于当前登录账号，否则会拿上一账号的令牌去连服务端。
+    pub fn valid_for(&self, account: &str) -> bool {
+        self.valid() && self.account == account
+    }
 }
 
 // ==================== 设备身份 ====================
@@ -129,13 +153,27 @@ pub struct DeviceIdentity {
 }
 
 impl DeviceIdentity {
-    fn path() -> Result<PathBuf> {
-        Ok(ensure_home()?.join("device.key"))
+    fn path_for(account: &str) -> Result<PathBuf> {
+        Ok(ensure_home()?.join(format!("device-{}.key", sanitize_scope(account))))
     }
 
-    /// 加载已有设备私钥；不存在则生成并 DPAPI 保护保存。
-    pub fn load_or_create() -> Result<Self> {
-        let path = Self::path()?;
+    /// 加载该账号的设备私钥；不存在则生成并 DPAPI 保护保存。
+    ///
+    /// 旧版本只有单个 `device.key`：仅当它属于同一个账号（config.json 记录的上次账号）时迁移，
+    /// 避免切换账号时把上一账号的设备身份错用给新账号（服务端返回 40306）。
+    pub fn load_or_create(account: &str) -> Result<Self> {
+        let path = Self::path_for(account)?;
+        if !path.exists() {
+            let legacy = ensure_home()?.join("device.key");
+            if legacy.exists() {
+                let belongs_to_account = Profile::load()
+                    .map(|p| account_scope(&p.tenant_code, &p.username) == sanitize_scope(account))
+                    .unwrap_or(false);
+                if belongs_to_account {
+                    fs::copy(&legacy, &path)?;
+                }
+            }
+        }
         if path.exists() {
             let raw = fs::read(&path)?;
             let der = dpapi::unprotect(&raw)?;
@@ -143,21 +181,23 @@ impl DeviceIdentity {
                 .map_err(|e| ClientError::Key(format!("设备私钥解析失败: {e}")))?;
             return Ok(Self::from_key(key, dpapi::OS_PROTECTED));
         }
-        let key = RsaPrivateKey::new(&mut rand::thread_rng(), 2048)
-            .map_err(|e| ClientError::Key(format!("设备密钥生成失败: {e}")))?;
-        let der = key
-            .to_pkcs8_der()
-            .map_err(|e| ClientError::Key(format!("设备私钥导出失败: {e}")))?;
-        let wrapped = dpapi::protect(der.as_bytes())?;
-        write_atomic(&path, &wrapped)?;
-        Ok(Self::from_key(key, dpapi::OS_PROTECTED))
+        Self::regenerate(account)
     }
 
-    /// 重新生成设备密钥（设备重新注册/私钥损坏时）。
-    pub fn regenerate() -> Result<Self> {
-        let path = Self::path()?;
-        let _ = fs::remove_file(&path);
-        Self::load_or_create()
+    /// 重新生成设备密钥（设备重新注册、换账号或私钥损坏时）。
+    pub fn regenerate(account: &str) -> Result<Self> {
+        let path = Self::path_for(account)?;
+        if path.exists() {
+            let backup = path.with_extension(format!("{}.bak", random_nonce()));
+            fs::copy(&path, backup)?;
+        }
+        // 先写好新身份，再原子替换。旧身份保留为 DPAPI 加密备份。
+        let key = RsaPrivateKey::new(&mut rand::thread_rng(), 2048)
+            .map_err(|e| ClientError::Key(format!("设备密钥生成失败: {e}")))?;
+        let der = key.to_pkcs8_der()
+            .map_err(|e| ClientError::Key(format!("设备私钥导出失败: {e}")))?;
+        write_atomic(&path, &dpapi::protect(der.as_bytes())?)?;
+        Ok(Self::from_key(key, dpapi::OS_PROTECTED))
     }
 
     fn from_key(key: RsaPrivateKey, protected_by_os: bool) -> Self {

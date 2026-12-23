@@ -13,6 +13,9 @@ import com.mileworks.security.entity.SecDevice;
 import com.mileworks.security.entity.SecKek;
 import com.mileworks.security.entity.SecTenant;
 import com.mileworks.security.entity.SecUser;
+import com.mileworks.security.auth.MemberPassword;
+import com.mileworks.security.mapper.SecSessionMapper;
+import org.springframework.transaction.annotation.Transactional;
 import com.mileworks.security.kms.OpenBaoKeyService;
 import com.mileworks.security.mapper.SecAuditLogMapper;
 import com.mileworks.security.mapper.SecDeviceMapper;
@@ -73,19 +76,23 @@ public class ConsoleService {
     private final SecAuditLogMapper auditMapper;
     private final SecUserMapper userMapper;
     private final SecDeviceMapper deviceMapper;
+    private final SecSessionMapper memberSessions;
     private final AuditService audit;
     /** 客户自管文件解密：必须走客户端反向授权，服务端不持有该 KEK */
     private final com.mileworks.security.service.ClientKekService clientKeks;
     private final com.mileworks.security.service.ClientChannelService channel;
+    private final com.mileworks.security.service.TeamDeliveryService deliveries;
 
     public ConsoleService(TenantService tenants, FileService files, CryptoService crypto,
                           ObjectStore store, OpenBaoKeyService bao, SecurityProperties props,
                           SettingsService settings, SecTenantMapper tenantMapper,
                           SecKekMapper kekMapper, SecFileMapper fileMapper,
                           SecAuditLogMapper auditMapper, SecUserMapper userMapper,
-                          SecDeviceMapper deviceMapper, AuditService audit,
+                          SecDeviceMapper deviceMapper, SecSessionMapper memberSessions, AuditService audit,
                           com.mileworks.security.service.ClientKekService clientKeks,
-                          com.mileworks.security.service.ClientChannelService channel) {
+                          com.mileworks.security.service.ClientChannelService channel,
+                          com.mileworks.security.service.TeamDeliveryService deliveries) {
+        this.deliveries = deliveries;
         this.tenants = tenants;
         this.files = files;
         this.crypto = crypto;
@@ -99,6 +106,7 @@ public class ConsoleService {
         this.auditMapper = auditMapper;
         this.userMapper = userMapper;
         this.deviceMapper = deviceMapper;
+        this.memberSessions = memberSessions;
         this.audit = audit;
         this.clientKeks = clientKeks;
         this.channel = channel;
@@ -159,6 +167,10 @@ public class ConsoleService {
         stats.put("tenantCount", scoped == null ? tenantRows.size() : 1);
         stats.put("fileCount", fileRows.size());
         stats.put("encryptedFileCount", encrypted);
+        stats.put("clientManagedCount", fileRows.stream()
+                .filter(f -> TenantService.CLIENT_MANAGED.equals(f.getKeyMode())).count());
+        stats.put("sharedKekCount", fileRows.stream()
+                .filter(f -> TenantService.SHARED_KEK.equals(f.getKeyMode())).count());
         stats.put("cipherBytes", cipherBytes);
         stats.put("plainBytes", plainBytes);
         stats.put("keyCount", scoped == null
@@ -317,6 +329,7 @@ public class ConsoleService {
         for (SecUser u : rows) {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("userId", u.getId());
+            m.put("passwordSet", u.getPasswordHash() != null);
             m.put("username", u.getUsername());
             m.put("displayName", u.getDisplayName());
             m.put("email", u.getEmail());
@@ -347,6 +360,7 @@ public class ConsoleService {
         for (SecUser u : userMapper.selectList(w)) {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("userId", u.getId());
+            m.put("passwordSet", u.getPasswordHash() != null);
             m.put("tenantCode", u.getTenantId());
             m.put("tenantName", names.getOrDefault(u.getTenantId(), u.getTenantId()));
             m.put("username", u.getUsername());
@@ -364,7 +378,7 @@ public class ConsoleService {
 
     /** 平台管理员在控制台创建租户用户（等价于从 PLM 同步一条用户记录） */
     public Map<String, Object> createUser(String tenantCode, String username, String displayName,
-                                         String email, String role, AuditActor actor) {
+                                         String email, String role, String password, AuditActor actor) {
         SecTenant t = findTenant(tenantCode);
         String name = username == null ? "" : username.trim();
         if (!name.matches("[A-Za-z0-9_.-]{2,64}")) {
@@ -385,6 +399,7 @@ public class ConsoleService {
         u.setTenantId(tenantCode);
         u.setPlmUserId("local-" + name);
         u.setUsername(name);
+        u.setPasswordHash(MemberPassword.encode(password));
         u.setDisplayName(displayName == null || displayName.isBlank() ? name : displayName.trim());
         u.setEmail(email == null || email.isBlank() ? null : email.trim());
         u.setRole(targetRole);
@@ -406,7 +421,21 @@ public class ConsoleService {
         return out;
     }
 
+    @Transactional
+    public Map<String, Object> setMemberPassword(String tenantCode, String userId, String password, AuditActor actor) {
+        SecUser user = userMapper.selectOne(new LambdaQueryWrapper<SecUser>()
+                .eq(SecUser::getTenantId, tenantCode).eq(SecUser::getId, userId).eq(SecUser::getDelFlag, 0));
+        if (user == null) throw Errors.biz(Errors.FILE_NOT_FOUND, "该企业下没有此成员");
+        user.setPasswordHash(MemberPassword.encode(password));
+        user.setUpdateTime(LocalDateTime.now());
+        userMapper.updateById(user);
+        memberSessions.revokeMember(tenantCode, userId);
+        record(actor, tenantCode, "MEMBER_PASSWORD_SET", "OK", null, null, null, null);
+        return Map.of("userId", userId);
+    }
+
     /** 启用 / 停用租户用户；停用后该用户无法再登录，已签发的会话在下次校验时失效 */
+    @Transactional
     public Map<String, Object> setUserStatus(String tenantCode, String userId, String status, AuditActor actor) {
         String target = status == null ? "" : status.trim().toUpperCase();
         if (!"ACTIVE".equals(target) && !"DISABLED".equals(target)) {
@@ -422,6 +451,7 @@ public class ConsoleService {
             u.setUpdateBy(actor == null ? null : actor.userId());
             u.setUpdateTime(LocalDateTime.now());
             userMapper.updateById(u);
+            if ("DISABLED".equals(target)) memberSessions.revokeMember(tenantCode, userId);
             record(actor, tenantCode, "USER_STATUS", "OK", null, null, null, null);
         }
         Map<String, Object> out = new LinkedHashMap<>();
@@ -538,6 +568,7 @@ public class ConsoleService {
         int target = bao.currentVersion(tenantCode);
         List<SecFile> rows = fileMapper.selectList(new LambdaQueryWrapper<SecFile>()
                 .eq(SecFile::getTenantId, tenantCode).eq(SecFile::getDelFlag, 0)
+                .eq(SecFile::getKeyMode, TenantService.SERVER_MANAGED)
                 .eq(SecFile::getStatus, "ACTIVE").orderByAsc(SecFile::getCreateTime));
 
         int rewrapped = 0;
@@ -719,10 +750,16 @@ public class ConsoleService {
         if (q != null && !q.isBlank()) {
             w.apply("file_name ILIKE {0}", "%" + escapeLike(q.trim()) + "%");
         }
-        if ("ENCRYPTED".equalsIgnoreCase(status)) {
-            w.likeRight(SecFile::getWrappedDek, "vault:");
-        } else if ("PLAIN".equalsIgnoreCase(status)) {
-            w.apply("(wrapped_dek is null or wrapped_dek not like 'vault:%')");
+        if ("ENCRYPTED".equalsIgnoreCase(status) || "PLAIN".equalsIgnoreCase(status)) {
+            // 与 isEncrypted 一致：客户端包装的 Wrapped DEK 没有 vault: 前缀
+            String encrypted = "(COALESCE(wrapped_dek, '') LIKE 'vault:%' OR "
+                    + "(key_mode IN ('CLIENT_MANAGED', 'SHARED_KEK') "
+                    + "AND BTRIM(COALESCE(wrapped_dek, '')) <> ''))";
+            w.apply("ENCRYPTED".equalsIgnoreCase(status) ? encrypted : "NOT " + encrypted);
+        } else if (TenantService.CLIENT_MANAGED.equals(status)
+                || TenantService.SERVER_MANAGED.equals(status)
+                || TenantService.SHARED_KEK.equals(status)) {
+            w.eq(SecFile::getKeyMode, status);
         }
         LocalDateTime fromTime = parseTime(from, false);
         LocalDateTime toTime = parseTime(to, true);
@@ -765,6 +802,20 @@ public class ConsoleService {
         return out;
     }
 
+    /** 控制台仅能管理自己上传的平台文件，员工文件由上传者在桌面端管理。 */
+    public Map<String, Object> shareConsoleFile(String tenantCode, String fileId, boolean shared, AuditActor actor) {
+        requireTenant(tenantCode);
+        SecFile file = files.require(tenantCode, fileId);
+        if (!TenantService.SERVER_MANAGED.equals(file.getKeyMode()) || !actor.userId().equals(file.getUploaderId())) {
+            throw Errors.biz(Errors.NO_PERMISSION, "仅支持当前管理员上传的平台托管文件");
+        }
+        if (fileMapper.setShared(tenantCode, fileId, actor.userId(), shared) != 1) {
+            throw Errors.biz(Errors.CONFLICT, "文件已变化，请刷新后重试");
+        }
+        record(actor, tenantCode, shared ? "SHARE_TENANT" : "UNSHARE_TENANT", "OK", fileId, file.getFileName(), null, null);
+        return Map.of("tenantShared", shared);
+    }
+
     public Map<String, Object> fileDetail(String tenantCode, String fileId) {
         requireTenant(tenantCode);
         SecFile f = files.require(tenantCode, fileId);
@@ -796,6 +847,9 @@ public class ConsoleService {
                         "当前平台不允许上传该类型文件，允许：" + settings.allowedExtensionsText());
             }
             InputStream limited = new LimitedInputStream(plainIn, maxBytes);
+            if (TenantService.CLIENT_MANAGED.equals(tenant.getKeyMode())) {
+                throw Errors.biz(Errors.CONFLICT, "客户自管企业请从桌面客户端上传");
+            }
             SecFile f = files.upload(tenant.getTenantCode(), fileId, safeName, null, null, null,
                     actor == null ? "platform-admin" : actor.userId(), "NORMAL", limited, declaredSize);
 
@@ -845,15 +899,18 @@ public class ConsoleService {
     public DecryptResult decrypt(String tenantCode, String fileId, AuditActor actor) {
         requireTenant(tenantCode);
         SecFile f = files.require(tenantCode, fileId);
+        boolean team = TenantService.SHARED_KEK.equals(f.getKeyMode());
         long started = System.currentTimeMillis();
         boolean clientManaged = "CLIENT_MANAGED".equalsIgnoreCase(String.valueOf(f.getKeyMode()));
         try {
             byte[] plain;
-            if (clientManaged) {
+            if (team) {
+                plain = deliveries.request(f, actor.userId());
+            } else if (clientManaged) {
                 // 客户自管：KEK 在客户端，服务端必须先向归属设备申请授权，拿到本次 DEK
                 String deviceId = clientKeks.deviceOf(tenantCode, f.getClientKekId(),
                         f.getClientKekVersion());
-                byte[] dek = channel.requestDek(tenantCode, f, deviceId, "DOWNLOAD", "PLM",
+                byte[] dek = channel.requestDek(tenantCode, f, deviceId, "DOWNLOAD", "CONSOLE",
                         "控制台请求解密文件", actor == null ? null : actor.ip());
                 try (InputStream cipher = files.openCipher(f)) {
                     plain = crypto.decryptBytesWithDek(cipher, dek);
@@ -875,8 +932,8 @@ public class ConsoleService {
             }
             long cost = System.currentTimeMillis() - started;
             record(actor, tenantCode, "DECRYPT", "OK", f.getFileId(), f.getFileName(), null, null);
-            String keyName = clientManaged ? f.getClientKekId() : f.getKeyName();
-            Integer keyVersion = clientManaged ? f.getClientKekVersion() : f.getKeyVersion();
+            String keyName = team ? f.getSharedKekId() : clientManaged ? f.getClientKekId() : f.getKeyName();
+            Integer keyVersion = team ? f.getSharedKekVersion() : clientManaged ? f.getClientKekVersion() : f.getKeyVersion();
             return new DecryptResult(plain, f.getFileName(), sha, true,
                     keyName, keyVersion == null ? 0 : keyVersion, cost, f.getCipherSize());
         } catch (Errors.BizException e) {
@@ -964,30 +1021,7 @@ public class ConsoleService {
 
     /** 平台级设备列表：设备被吊销后无法自行重新注册，管理员可在此恢复 */
     public List<Map<String, Object>> deviceViews(String tenantCode) {
-        LambdaQueryWrapper<SecDevice> w = new LambdaQueryWrapper<SecDevice>()
-                .eq(SecDevice::getDelFlag, 0);
-        if (tenantCode != null && !tenantCode.isBlank()) {
-            w.eq(SecDevice::getTenantId, tenantCode);
-        }
-        w.orderByDesc(SecDevice::getCreateTime).last("limit 500");
-        Map<String, String> names = tenantNames();
-        List<Map<String, Object>> out = new ArrayList<>();
-        for (SecDevice d : deviceMapper.selectList(w)) {
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("deviceId", d.getId());
-            m.put("tenantCode", d.getTenantId());
-            m.put("tenantName", names.getOrDefault(d.getTenantId(), d.getTenantId()));
-            m.put("userId", d.getUserId());
-            m.put("deviceName", d.getDeviceName());
-            m.put("osInfo", d.getOsInfo());
-            m.put("appVersion", d.getAppVersion());
-            m.put("status", d.getStatus());
-            m.put("fingerprint", d.getFingerprint());
-            m.put("createTime", d.getCreateTime() == null ? null : d.getCreateTime().toString());
-            m.put("lastSeenTime", d.getLastSeenTime() == null ? null : d.getLastSeenTime().toString());
-            out.add(m);
-        }
-        return out;
+        return deviceMapper.consoleDevices(tenantCode == null ? "" : tenantCode.trim());
     }
 
     /** 恢复被吊销（禁用）的设备 */
@@ -1133,8 +1167,9 @@ public class ConsoleService {
     private boolean isEncrypted(SecFile f) {
         String dek = f.getWrappedDek();
         if (dek == null || dek.isBlank()) return false;
-        // 客户自管文件的 DEK 由客户端 KEK 包装，不以 vault: 开头，但同样是加密入库
-        if ("CLIENT_MANAGED".equalsIgnoreCase(String.valueOf(f.getKeyMode()))) return true;
+        // 客户端包装（单机 KEK / 企业共享 KEK）的 Wrapped DEK 不以 vault: 开头，但同样是加密入库
+        String mode = String.valueOf(f.getKeyMode());
+        if ("CLIENT_MANAGED".equalsIgnoreCase(mode) || "SHARED_KEK".equalsIgnoreCase(mode)) return true;
         return dek.startsWith("vault:");
     }
 
@@ -1148,8 +1183,14 @@ public class ConsoleService {
         m.put("plainSize", f.getPlainSize());
         m.put("cipherSize", f.getCipherSize());
         m.put("algorithm", f.getAlgorithm());
-        m.put("keyName", f.getKeyName());
-        m.put("keyVersion", f.getKeyVersion());
+        boolean client = TenantService.CLIENT_MANAGED.equals(f.getKeyMode());
+        boolean shared = TenantService.SHARED_KEK.equals(f.getKeyMode());
+        m.put("keyMode", f.getKeyMode());
+        m.put("tenantShared", Boolean.TRUE.equals(f.getTenantShared()));
+        m.put("keyName", shared ? f.getSharedKekId()
+                : (client ? f.getClientKekId() : f.getKeyName()));
+        m.put("keyVersion", shared ? f.getSharedKekVersion()
+                : (client ? f.getClientKekVersion() : f.getKeyVersion()));
         m.put("plainSha256", f.getPlainSha256());
         m.put("encrypted", isEncrypted(f));
         m.put("createdAt", f.getCreateTime() == null ? null : f.getCreateTime().toString());
@@ -1157,20 +1198,9 @@ public class ConsoleService {
     }
 
     private Map<String, Object> detailView(String tenantCode, SecFile f) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("fileId", f.getFileId());
-        m.put("tenantId", f.getTenantId());
-        m.put("tenantName", findTenant(tenantCode).getName());
-        m.put("fileName", f.getFileName());
-        m.put("fileVersion", f.getFileVersion() == null ? 1 : f.getFileVersion());
-        m.put("plainSize", f.getPlainSize());
-        m.put("cipherSize", f.getCipherSize());
-        m.put("algorithm", f.getAlgorithm());
-        m.put("keyName", f.getKeyName());
-        m.put("keyVersion", f.getKeyVersion());
-        m.put("plainSha256", f.getPlainSha256());
-        m.put("encrypted", isEncrypted(f));
-        m.put("createdAt", f.getCreateTime() == null ? null : f.getCreateTime().toString());
+        Map<String, Object> m = listView(f, Map.of(tenantCode, findTenant(tenantCode).getName()));
+        boolean client = TenantService.CLIENT_MANAGED.equals(f.getKeyMode());
+        boolean shared = TenantService.SHARED_KEK.equals(f.getKeyMode());
         m.put("objectKey", f.getObjectKey());
         m.put("cipherPath", cipherPath(f.getObjectKey()));
         m.put("bucket", f.getBucket());
@@ -1181,14 +1211,16 @@ public class ConsoleService {
         m.put("uploaderId", f.getUploaderId());
         m.put("wrappedDek", f.getWrappedDek());
         m.put("dekStatus", isEncrypted(f) ? "WRAPPED" : "MISSING");
-        m.put("keyPath", "transit/keys/" + f.getKeyName());
+        m.put("keyPath", (client || shared) ? null : "transit/keys/" + f.getKeyName());
         m.put("chain", List.of(
                 label("文件", f.getFileName() + " · v" + (f.getFileVersion() == null ? 1 : f.getFileVersion())
                         + " · " + f.getPlainSize() + " 字节"),
                 label("DEK", "独立数据密钥 · " + f.getAlgorithm() + " · Wrapped: "
                         + shorten(f.getWrappedDek(), 26)),
-                label("KEK", f.getKeyName() + " · v" + f.getKeyVersion() + "（OpenBao Transit）"),
-                label("OpenBao", "transit/keys/" + f.getKeyName())));
+                label("KEK", m.get("keyName") + " · v" + m.get("keyVersion")),
+                shared ? label("企业共享 KEK", "KEK 只在成员客户端密钥包中，服务端无任何私钥")
+                        : (client ? label("客户自管", "解密需向持有该密钥的客户端申请授权")
+                                : label("OpenBao", "transit/keys/" + f.getKeyName()))));
         return m;
     }
 

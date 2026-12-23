@@ -270,8 +270,42 @@ public class CryptoService {
         }
     }
 
-    private record HeaderInfo(Trd1.Header header, long cipherSize, int chunkSize, long chunks) {}
+    /**
+     * 模式二：入库用企业共享 KEK 包装的 TRD1 容器，**服务端不接触 DEK 与 KEK**。
+     *
+     * <p>DEK 由客户端用共享 KEK 包装（Wrapped DEK），共享 KEK 只存在于成员客户端；
+     * 服务端唯一能做的是结构校验，解密与完整性校验都由持有密钥包的成员在本地完成。</p>
+     */
+    public EncryptResult storeSharedKekCipher(String tenantId, String fileId, String fileName,
+                                              String sharedKekId, int sharedKekVersion,
+                                              String wrappedDek, Path cipherPath) {
+        if (wrappedDek == null || wrappedDek.isBlank()) {
+            throw Errors.biz(Errors.BAD_REQUEST, "缺少共享 KEK 包装的 Wrapped DEK");
+        }
+        String objectKey = objectKey(tenantId, fileId);
+        try {
+            HeaderInfo hi = inspect(cipherPath, fileName);
+            try (InputStream ci = Files.newInputStream(cipherPath)) {
+                store.put(objectKey, ci, hi.cipherSize);
+            }
+            log.info("共享 KEK 密文入库（服务端不接触密钥）: fileId={}, tenant={}, kek={}v{}, cipher={}B",
+                    fileId, tenantId, sharedKekId, sharedKekVersion, hi.cipherSize);
+            return new EncryptResult(objectKey, hi.header.plainLength,
+                    HexFormat.of().formatHex(hi.header.plainSha256), hi.cipherSize,
+                    hi.chunkSize, (int) hi.chunks, "shared:" + sharedKekId,
+                    sharedKekVersion, wrappedDek);
+        } catch (Errors.BizException e) {
+            store.delete(objectKey);
+            throw e;
+        } catch (Exception e) {
+            store.delete(objectKey);
+            log.error("共享 KEK 密文入库失败: tenant={}, file={}, err={}", tenantId, fileId,
+                    e.getClass().getSimpleName());
+            throw Errors.biz(Errors.INTERNAL, "密文入库失败");
+        }
+    }
 
+    private record HeaderInfo(Trd1.Header header, long cipherSize, int chunkSize, long chunks) {}
     /** TRD1 结构性校验：头可读、长度自洽、明文摘要存在、大小与扩展名受限 */
     private HeaderInfo inspect(Path cipherPath, String fileName) throws Exception {
         long cipherSize = Files.size(cipherPath);

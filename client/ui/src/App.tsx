@@ -1,20 +1,22 @@
 import { useCallback, useEffect, useState } from "react";
 import Sidebar, { type PageKey } from "./components/Sidebar";
 import { Alert, Spinner } from "./components/ui";
-import Dashboard from "./pages/Dashboard";
+import Portable from "./pages/Portable";
 import Devices from "./pages/Devices";
-import Encrypt from "./pages/Encrypt";
+
 import Files from "./pages/Files";
 import Authorization from "./pages/Authorization";
 import KeyManagement from "./pages/KeyManagement";
 import Login from "./pages/Login";
 import Settings from "./pages/Settings";
-import { describeError } from "./services/api";
+import TeamKeys from "./pages/TeamKeys";
+import { api, describeError } from "./services/api";
 import { loadState, logout } from "./services/auth";
 import type { StateInfo } from "./services/types";
 
 export default function App() {
   const [state, setState] = useState<StateInfo | null>(null);
+  const [uploadBusy, setUploadBusy] = useState(false);
   const [page, setPage] = useState<PageKey>("home");
   const [error, setError] = useState("");
 
@@ -30,6 +32,31 @@ export default function App() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // 只更新授权通道，避免刷新整个工作台、覆盖正在编辑的内容。
+  useEffect(() => {
+    if (!state?.connected || uploadBusy || page === "authz") return;
+    let disposed = false;
+    let updating = false;
+    const timer = window.setInterval(async () => {
+      if (updating) return;
+      updating = true;
+      try {
+        const shared = await api.sharedKeyStatus();
+        if (!disposed) setState(prev => prev && { ...prev, shared, tenant_mode: shared.tenantMode });
+        const channel = await api.channelStatus().catch(() => null);
+        if (!disposed) setState(prev => prev && { ...prev, channel, pending_approvals: channel?.pending.length ?? 0 });
+      } catch {
+        if (!disposed) setState(prev => prev && { ...prev, shared: null, channel: null });
+      } finally {
+        updating = false;
+      }
+    }, 5000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [state?.connected, state?.profile.device_id, uploadBusy, page]);
 
   const onLogout = async () => {
     try {
@@ -54,32 +81,32 @@ export default function App() {
     return <Login state={state} onDone={() => void refresh()} />;
   }
 
-  // 平台托管租户下不存在客户端密钥与反向授权，页面不可进入
-  const selected: PageKey =
-    state.tenant_mode && state.tenant_mode !== "CLIENT_MANAGED"
-      && (page === "keys" || page === "authz")
-      ? "home"
-      : page;
+  const selected = page;
 
   return (
     <div className="app">
       <Sidebar
         page={selected}
+        locked={uploadBusy}
+        tenant={state.profile.tenant_code}
+        connected={!!state.shared}
+        inbox={(state.shared?.plmRequests?.length || 0) + (state.shared?.deliveries?.length || 0)}
+        approvals={state.pending_approvals}
+        joins={state.shared?.requests?.length || 0}
         onSelect={setPage}
         username={state.profile.username}
         server={state.profile.server_url}
-        tenantMode={state.tenant_mode || state.key_mode}
         onLogout={() => void onLogout()}
       />
       <main className="main">
         {error ? <Alert tone="fail">{error}</Alert> : null}
-        {selected === "home" ? (
-          <Dashboard state={state} onRefresh={() => void refresh()} onNavigate={setPage} />
+        {selected === "home" || selected === "plm" ? (
+          <Portable state={state} approvals={selected === "plm"} navigate={setPage} refresh={refresh} onBusy={setUploadBusy} />
         ) : null}
-        {selected === "encrypt" ? (
-          <Encrypt state={state} onNavigate={setPage} onRefresh={() => void refresh()} />
+        {selected === "files" ? <Files onBusy={setUploadBusy} state={state} onRefresh={() => void refresh()} /> : null}
+        {selected === "teamkeys" ? (
+          <TeamKeys state={state} onRefresh={() => void refresh()} />
         ) : null}
-        {selected === "files" ? <Files state={state} onRefresh={() => void refresh()} /> : null}
         {selected === "keys" ? (
           <KeyManagement state={state} onRefresh={() => void refresh()} />
         ) : null}

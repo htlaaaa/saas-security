@@ -6,6 +6,8 @@
 //! - 上传/下载按「模式」分流：租户模式决定上传执行端（托管=服务端加密，自管=本地加密），
 //!   文件实际加密模式决定下载执行端（托管=服务端自动解密，自管=本地 KEK 解密）。
 
+#[path = "portable.rs"]
+mod portable;
 use crate::api::Api;
 use crate::channel::{ChannelStatus, ClientChannel, Policy};
 use crate::client_kek::{ClientKek, KekInfo};
@@ -18,6 +20,7 @@ use crate::keyprovider::{
     PlatformKeyProvider, SecretDek,
 };
 use crate::keys::{KeyAgent, VaultEntry, Vault};
+use crate::shared_key::{self, SharedKeyProvider, UserIdentity};
 use crate::store::{Operation, OperationStats, Store, OP_DOWNLOAD, OP_EXCHANGE};
 use plmsec_crypto::{encrypt_file_with_progress, generate_dek, hash_file, to_hex};
 use serde::{Deserialize, Serialize};
@@ -25,6 +28,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use zeroize::Zeroize;
 
 /// 租户级密钥托管模式缓存键：由服务端登录响应下发，只读，用户不可修改。
 pub const SETTING_TENANT_MODE: &str = "tenant_key_mode";
@@ -78,6 +83,9 @@ pub struct FileRow {
     pub chunk_count: i64,
     pub key_version: i64,
     pub key_mode: String,
+    pub local_key_owner: Option<bool>,
+    pub uploaded_by_me: bool,
+    pub tenant_shared: bool,
     pub created_at: String,
 }
 
@@ -142,6 +150,9 @@ struct PendingUpload {
     cipher_path: PathBuf,
     wrapped_header: String,
     mode: KeyMode,
+    /// 包装 DEK 所用 KEK 编号/版本（模式二为共享 KEK，单机模式为设备 KEK）
+    kek_id: String,
+    kek_version: u32,
     created_ms: i64,
 }
 
@@ -162,6 +173,13 @@ pub struct Client {
     platform: PlatformKeyProvider,
     kek: Arc<Mutex<ClientKek>>,
     client_provider: ClientManagedKeyProvider,
+    /// 模式二：用户长期密钥对（私钥只在本机）
+    identity: Arc<Mutex<UserIdentity>>,
+    /// 模式二：企业共享 KEK 的包装/解包入口
+    shared: SharedKeyProvider,
+    /// 本机私钥与服务端登记公钥是否一致：MATCH / CREATED / MISMATCH / UNKNOWN
+    identity_state: Mutex<String>,
+    customer_mode: AtomicBool,
     pending_uploads: Mutex<HashMap<String, PendingUpload>>,
     channel: Mutex<Option<ClientChannel>>,
 }
@@ -169,12 +187,21 @@ pub struct Client {
 impl Client {
     /// 用已有配置构造（不联网）。
     pub fn new(profile: Profile) -> Result<Self> {
+        Self::init(profile, true)
+    }
+
+    fn init(profile: Profile, restore: bool) -> Result<Self> {
         let api = Api::new(&profile.server_url)?;
-        let device = DeviceIdentity::load_or_create()?;
+        // 设备密钥、用户身份密钥都按「租户-账号」隔离：
+        // 同一台电脑切换账号时不会复用上一账号的设备身份（否则服务端返回 40306）
+        let account = crate::config::account_scope(&profile.tenant_code, &profile.username);
+        let device = DeviceIdentity::load_or_create(&account)?;
         let agent = KeyAgent::load_or_create()?;
         let store = Store::open()?;
-        let kek = Arc::new(Mutex::new(ClientKek::load_or_create()?));
+        let kek = Arc::new(Mutex::new(ClientKek::disconnected()));
         let client_provider = ClientManagedKeyProvider::new(kek.clone());
+        let identity = Arc::new(Mutex::new(UserIdentity::load_or_create(&account)?));
+        let shared = SharedKeyProvider::new(identity.clone());
         let mut c = Self {
             api,
             profile,
@@ -184,21 +211,50 @@ impl Client {
             platform: PlatformKeyProvider::new(),
             kek,
             client_provider,
+            identity,
+            shared,
+            customer_mode: AtomicBool::new(false),
+            identity_state: Mutex::new("UNKNOWN".to_string()),
             pending_uploads: Mutex::new(HashMap::new()),
             channel: Mutex::new(None),
         };
         if let Some(s) = SessionState::load() {
-            if s.valid() {
+            if restore && !c.profile.tenant_mode.is_empty() && s.valid_for(&account)
+                && s.server_url == c.profile.server_url
+                && s.device_id == c.profile.device_id
+                && s.user_id == c.profile.user_id
+            {
                 c.api.set_token(Some(s.token));
-                c.start_channel();
+                c.start_channel()?;
             }
         }
         Ok(c)
     }
 
     /// 建立客户端长连接通道并上报本机 KEK 元数据（失败只影响反向授权，不影响本地加解密）。
-    fn start_channel(&mut self) {
-        let _ = self.register_kek_metadata();
+    fn start_channel(&mut self) -> Result<()> {
+        let device = &self.profile.device_id;
+        if device.is_empty() {
+            return Err(ClientError::Config("请重新登录以确认设备身份".into()));
+        }
+        let registered = self.registered_local_keys()?;
+        let mut local = ClientKek::for_device(device, &registered)?;
+        if registered.is_empty() {
+            match self.api.register_client_kek(local.kek_id(), local.active_version()) {
+                Ok(_) => {}
+                Err(ClientError::Api { code: 40306, .. }) => local.mark_unavailable(),
+                Err(e) => return Err(e),
+            }
+        }
+        let available = !local.kek_id().is_empty();
+        self.kek = Arc::new(Mutex::new(local));
+        self.client_provider = ClientManagedKeyProvider::new(self.kek.clone());
+        // 模式二：登录后同步用户公钥（只上传公钥，不上传私钥）
+        let _ = self.sync_identity();
+        if !available {
+            log_line("未找到匹配本设备的历史单机密钥，单机审批暂停。企业文件仍可正常使用。");
+            return Ok(());
+        }
         match ClientChannel::start(&self.api, self.kek.clone(), &self.profile.device_id) {
             Ok(ch) => {
                 if let Ok(mut guard) = self.channel.lock() {
@@ -210,12 +266,480 @@ impl Client {
             }
             Err(e) => crate::client::log_line(&format!("客户端通道未建立: {e}")),
         }
+        Ok(())
     }
 
-    /// 加密模式由 KEK 归属决定：客户端只用本机 KEK，因此恒为客户自管。
-    /// 平台托管文件（服务端 OpenBao KEK）由服务端加解密，客户端只按文件实际模式处理。
+    /// 企业策略由登录响应提供。未知策略绝不自动发送原文。
     pub fn tenant_mode(&self) -> KeyMode {
-        KeyMode::ClientManaged
+        if !self.customer_mode.load(Ordering::Relaxed) && self.profile.tenant_mode == "SERVER_MANAGED" {
+            KeyMode::ServerManaged
+        } else {
+            KeyMode::SharedKek
+        }
+    }
+
+    /// 同步本机用户公钥与服务端登记状态。
+    ///
+    /// - 服务端没有登记：登记本机公钥（首次使用）；
+    /// - 指纹一致：正常；
+    /// - 指纹不一致：本机私钥与服务端登记的公钥不是同一把（典型场景：换电脑后未恢复私钥），
+    ///   此时不覆盖服务端公钥，避免让已有密钥包全部失效。
+    pub fn sync_identity(&self) -> Result<String> {
+        if !self.api.has_token() {
+            self.set_identity_state("UNKNOWN");
+            return Ok("UNKNOWN".to_string());
+        }
+        let public_key = {
+            let id = self
+                .identity
+                .lock()
+                .map_err(|_| ClientError::Key("本机身份状态锁失败".into()))?;
+            id.public_key_b64.clone()
+        };
+        let me = self.api.keys_me()?;
+        let server_fp = me
+            .get("identity")
+            .and_then(|i| i.get("fingerprint"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let state = match server_fp {
+            None => {
+                self.api.register_user_key(&public_key)?;
+                "CREATED"
+            }
+            Some(fp) => {
+                let local_fp = self.local_fingerprint()?;
+                if fp == local_fp {
+                    "MATCH"
+                } else {
+                    "MISMATCH"
+                }
+            }
+        };
+        if me["shared"]["kekId"].is_string() {
+            self.join_team(false)?;
+        }
+        self.set_identity_state(state);
+        Ok(state.to_string())
+    }
+
+    fn set_identity_state(&self, state: &str) {
+        if let Ok(mut s) = self.identity_state.lock() {
+            *s = state.to_string();
+        }
+    }
+
+    pub fn identity_state(&self) -> String {
+        self.identity_state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| "UNKNOWN".to_string())
+    }
+
+    pub fn local_fingerprint(&self) -> Result<String> {
+        let id = self
+            .identity
+            .lock()
+            .map_err(|_| ClientError::Key("本机身份状态锁失败".into()))?;
+        Ok(id.fingerprint.clone())
+    }
+
+    pub fn local_public_key(&self) -> Result<String> {
+        let id = self
+            .identity
+            .lock()
+            .map_err(|_| ClientError::Key("本机身份状态锁失败".into()))?;
+        Ok(id.public_key_b64.clone())
+    }
+
+    /// 管理员明确同意后才在客户侧解密，只交付本次申请的明文。
+    pub fn deliver_to_console(&self, request_id: &str, file_id: &str, approve: bool) -> Result<()> {
+        let me = self.api.keys_me()?;
+        let current = me["deliveries"].as_array().into_iter().flatten()
+            .find(|r| r["id"] == request_id && r["fileId"] == file_id)
+            .ok_or_else(|| ClientError::Config("申请已结束或无权处理".into()))?;
+        if !approve {
+            return self.api.deliver(request_id, file_id, None);
+        }
+        let ctx = self.key_context(file_id, current["fileName"].as_str().unwrap_or_default());
+        let GrantState::Granted(grant) = self.shared.unwrap_dek(&self.api, &ctx)? else {
+            return Err(ClientError::Config("未获得该文件的解密权限".into()));
+        };
+        let mut cipher = self.api.cipher_stream(file_id)?;
+        let mut plain = zeroize::Zeroizing::new(Vec::new());
+        plmsec_crypto::decrypt(&mut cipher, &mut *plain, grant.dek.expose())
+            .map_err(|_| ClientError::Format("密文校验失败，未交付文件".into()))?;
+        if grant.plain_size != plain.len() as i64
+            || !plmsec_crypto::sha256_hex(&plain).eq_ignore_ascii_case(&grant.plain_sha256) {
+            return Err(ClientError::Format("文件完整性校验失败".into()));
+        }
+        self.api.deliver(request_id, file_id, Some(std::mem::take(&mut *plain)))
+    }
+
+    pub fn join_team(&self, retry: bool) -> Result<()> {
+        self.api.post("/api/v1/keys/devices/join", &serde_json::json!({
+            "publicKey": self.local_public_key()?, "retry": retry
+        }))?;
+        Ok(())
+    }
+
+    /// 只给确认过的目标公钥分发本设备实际持有的版本，不传输私钥或明文密钥。
+    pub fn decide_device(&self, request_id: &str, fingerprint: &str, approve: bool) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let me = self.api.keys_me()?;
+        let target = me["requests"].as_array().into_iter().flatten()
+            .find(|r| r["requestId"] == request_id && r["fingerprint"] == fingerprint)
+            .ok_or_else(|| ClientError::Config("申请已处理或设备身份已变化，请刷新".into()))?;
+        let mut packages = Vec::new();
+        if approve {
+            let public = target["publicKey"].as_str().unwrap_or_default();
+            let digest = Sha256::digest(crate::config::base64_decode(public)?);
+            if to_hex(&digest[..16]) != fingerprint {
+                return Err(ClientError::Key("申请设备身份不匹配".into()));
+            }
+            let shared = &me["shared"];
+            let kid = shared["kekId"].as_str().unwrap_or_default();
+            for row in shared["myEnvelopes"].as_array().into_iter().flatten() {
+                let version = row["version"].as_u64().unwrap_or(0) as u32;
+                let mut key = self.shared.kek_for(&self.api, kid, version)?;
+                let envelope = shared_key::wrap_kek_for(public, &key);
+                key.zeroize();
+                packages.push(serde_json::json!({"kekId":kid,"version":version,"envelope":envelope?}));
+            }
+        }
+        self.api.post("/api/v1/keys/devices/decide", &serde_json::json!({
+            "requestId":request_id, "fingerprint":fingerprint, "approve":approve, "packages":packages
+        }))?;
+        Ok(())
+    }
+
+    fn refresh_upload_policy(&self) -> Result<()> {
+        let me = self.api.keys_me()?;
+        if me["tenantMode"] != "SERVER_MANAGED" {
+            self.customer_mode.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// 模式二状态汇总（给界面展示）：本机身份、服务端身份、共享 KEK 与我的密钥包。
+    pub fn shared_status(&self) -> Result<serde_json::Value> {
+        let local_fp = self.local_fingerprint()?;
+        let mut me = self.api.keys_me()?;
+        if me["tenantMode"] != "SERVER_MANAGED" {
+            self.customer_mode.store(true, Ordering::Relaxed);
+        }
+        if me["shared"]["kekId"].is_string() && me["deviceStatus"] == "NEW" {
+            self.join_team(false)?;
+            me = self.api.keys_me()?;
+        }
+        let server_identity = me.get("identity").cloned().unwrap_or(serde_json::Value::Null);
+        let server_fp = server_identity
+            .get("fingerprint")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let approved = me["deviceFingerprint"] == local_fp && me["deviceStatus"] == "APPROVED";
+        let enrolled = approved && me["shared"].get("enrolled").and_then(|v| v.as_bool()).unwrap_or(false);
+        // 不把密钥包密文回传给前端：仅保留状态字段
+        if let Some(obj) = me.as_object_mut() {
+            if let Some(s) = obj.get_mut("shared").and_then(|v| v.as_object_mut()) {
+                s.remove("myEnvelope");
+                if let Some(list) = s.get_mut("myEnvelopes").and_then(|v| v.as_array_mut()) {
+                    for item in list.iter_mut() {
+                        if let Some(o) = item.as_object_mut() {
+                            o.remove("envelope");
+                        }
+                    }
+                }
+            }
+            if let Some(id) = obj.get_mut("identity").and_then(|v| v.as_object_mut()) {
+                id.remove("publicKey");
+            }
+        }
+        Ok(serde_json::json!({
+            "userId": me.get("userId").cloned().unwrap_or(serde_json::Value::Null),
+            "username": me.get("username").cloned().unwrap_or(serde_json::Value::Null),
+            "role": me.get("role").cloned().unwrap_or(serde_json::Value::Null),
+            "localFingerprint": local_fp,
+            "protectedByOs": self.identity.lock().map(|i| i.protected_by_os).unwrap_or(false),
+            "serverFingerprint": server_fp,
+            "identityState": if enrolled || server_fp == local_fp { "MATCH" } else { "MISMATCH" },
+            "deviceStatus":me["deviceStatus"],
+            "tenantMode":self.tenant_mode().as_str(),
+            "deliveries":me["deliveries"],
+            "plmRequests":me["plmRequests"],
+            "requests":me["requests"].as_array().into_iter().flatten().map(|r| serde_json::json!({
+                "requestId":r["requestId"], "deviceName":r["deviceName"], "username":r["username"],
+                "fingerprint":r["fingerprint"], "requestedAt":r["requestedAt"]
+            })).collect::<Vec<_>>(),
+            "hasBackup": me.get("hasBackup").and_then(|v| v.as_bool()).unwrap_or(false),
+            "shared": me.get("shared"),
+            "enrolled": enrolled,
+        }))
+    }
+
+    /// 启用企业加密（首次引导）：生成共享 KEK 并为自己生成密钥包。
+    ///
+    /// 已存在共享 KEK 时不会覆盖，只返回当前状态（成员必须由管理员授权）。
+    pub fn shared_enable(&self) -> Result<serde_json::Value> {
+        let state = self.sync_identity()?;
+        if state == "MISMATCH" {
+            return Err(ClientError::Config(
+                "本机私钥与服务端登记的公钥不一致：请先在「团队密钥」中恢复原私钥，或让管理员重新授权"
+                    .into(),
+            ));
+        }
+        let me = self.api.keys_me()?;
+        let shared = me.get("shared").cloned().unwrap_or(serde_json::Value::Null);
+        let active_version = shared.get("activeVersion").and_then(|v| v.as_u64()).unwrap_or(0);
+        if active_version > 0 {
+            if shared.get("enrolled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if me["tenantMode"] == "SERVER_MANAGED" {
+                    // 先确认原设备确实能解封旧密钥，避免把企业切换到不可恢复的状态。
+                    let (_, _, mut existing) = self.shared.active_kek(&self.api)?;
+                    existing.zeroize();
+                    self.api.post("/api/v1/keys/shared/activate", &serde_json::json!({}))?;
+                    self.customer_mode.store(true, Ordering::Relaxed);
+                }
+                return Ok(serde_json::json!({
+                    "status": "ALREADY_ENROLLED",
+                    "message": "企业共享密钥已启用，本账号已持有密钥包",
+                }));
+            }
+            return Err(ClientError::Config(
+                "企业已启用共享密钥，但本账号没有密钥包：请让企业管理员在「团队密钥」中授权".into(),
+            ));
+        }
+        let user_id = me
+            .get("userId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ClientError::Format("服务端未返回用户标识".into()))?
+            .to_string();
+        let public_key = self.local_public_key()?;
+        let fingerprint = self.local_fingerprint()?;
+        let mut kek = shared_key::random_key32();
+        let envelope = shared_key::wrap_kek_for(&public_key, &kek);
+        let result = envelope.and_then(|env| {
+            let kek_id = shared_key::new_kek_id();
+            let envelopes = serde_json::json!([{
+                "userId": user_id,
+                "envelope": env,
+                "keyFingerprint": fingerprint,
+            }]);
+            let view = self.api.shared_create(&kek_id, 1, envelopes)?;
+            Ok((kek_id, view))
+        });
+        let out = match result {
+            Ok((kek_id, view)) => {
+                self.customer_mode.store(true, Ordering::Relaxed);
+                self.join_team(false)?;
+                self.shared.remember_public(&kek_id, 1, kek);
+                serde_json::json!({
+                    "status": "ENABLED",
+                    "kekId": kek_id,
+                    "message": "企业共享密钥已启用，其他成员需要管理员授权后才能解密",
+                    "version": view["activeVersion"],
+                })
+            }
+            Err(e) => Err(e)?,
+        };
+        std::mem::take(&mut kek);
+        Ok(out)
+    }
+
+    /// 取回租户成员列表（含公钥与密钥包状态）。
+    pub fn shared_members(&self) -> Result<serde_json::Value> {
+        self.api.keys_members()
+    }
+
+    /// 管理员为成员授权：用成员公钥加密共享 KEK，上传密钥包。
+    pub fn shared_grant(&self, user_id: &str) -> Result<serde_json::Value> {
+        let members = self.api.keys_members()?;
+        let rows = members
+            .get("records")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let target = rows
+            .iter()
+            .find(|m| m.get("userId").and_then(|v| v.as_str()) == Some(user_id))
+            .cloned()
+            .ok_or_else(|| ClientError::Config("成员不存在".into()))?;
+        if !target.get("hasKey").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Err(ClientError::Config(
+                "该成员尚未在本机登录过客户端（未登记用户公钥），请让其先登录一次客户端".into(),
+            ));
+        }
+        let public_key = target
+            .get("publicKey")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ClientError::Format("成员公钥缺失".into()))?;
+        let fingerprint = target
+            .get("fingerprint")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let me = self.api.keys_me()?;
+        let shared = me.get("shared").cloned().unwrap_or(serde_json::Value::Null);
+        let kek_id = shared
+            .get("kekId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                ClientError::Config("企业尚未启用共享密钥，请先在本机启用企业加密".into())
+            })?
+            .to_string();
+        let version = shared.get("activeVersion").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let mut kek = self.shared.kek_for(&self.api, &kek_id, version)?;
+        let envelope = shared_key::wrap_kek_for(public_key, &kek);
+        let result = envelope.and_then(|env| {
+            self.api
+                .shared_grant(user_id, version, &env, &fingerprint)
+        });
+        std::mem::take(&mut kek);
+        let view = result?;
+        Ok(serde_json::json!({
+            "status": "GRANTED",
+            "message": "已为该成员分发企业共享密钥包",
+            "shared": view,
+        }))
+    }
+
+    /// 撤销成员的密钥包（只影响后续获取，无法收回其已获得的 KEK）。
+    pub fn shared_revoke(&self, user_id: &str) -> Result<serde_json::Value> {
+        let out = self.api.shared_revoke(user_id)?;
+        Ok(serde_json::json!({
+            "status": "REVOKED",
+            "message": "已撤销该成员的密钥包：之后无法解密新文件，但已获得的旧 KEK 仍可解旧文件",
+            "result": out,
+        }))
+    }
+
+    /// 轮换企业共享 KEK：生成新 KEK 并给所有已登记公钥的成员重新分发密钥包。
+    pub fn shared_rotate(&self) -> Result<serde_json::Value> {
+        let me = self.api.keys_me()?;
+        let shared = me.get("shared").cloned().unwrap_or(serde_json::Value::Null);
+        let kek_id = shared
+            .get("kekId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ClientError::Config("企业尚未启用共享密钥".into()))?
+            .to_string();
+        let active = shared.get("activeVersion").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let members = self.api.get("/api/v1/keys/devices/recipients")?;
+        let rows = members
+            .get("records")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut kek = shared_key::random_key32();
+        let next = active + 1;
+        let mut envelopes = Vec::new();
+        let mut skipped = 0usize;
+        for m in &rows {
+            let uid = m.get("userId").and_then(|v| v.as_str()).unwrap_or("");
+            let pk = m.get("publicKey").and_then(|v| v.as_str()).unwrap_or("");
+            let fp = m.get("fingerprint").and_then(|v| v.as_str()).unwrap_or("");
+            match shared_key::wrap_kek_for(pk, &kek) {
+                Ok(env) => envelopes.push(serde_json::json!({
+                    "userId": uid, "envelope": env, "keyFingerprint": fp,
+                })),
+                Err(_) => skipped += 1,
+            }
+        }
+        let result = if envelopes.is_empty() || skipped != 0 {
+            Err(ClientError::Config("部分设备无法接收新密钥，本次更新已取消".into()))
+        } else {
+            self.api
+                .shared_create(&kek_id, next, serde_json::Value::Array(envelopes.clone()))
+        };
+        match result {
+            Ok(view) => {
+                self.shared.remember_public(&kek_id, next, kek);
+                std::mem::take(&mut kek);
+                Ok(serde_json::json!({
+                    "status": "ROTATED",
+                    "kekVersion": next,
+                    "distributed": envelopes.len(),
+                    "skipped": skipped,
+                    "message": format!(
+                        "共享 KEK 已轮换到 v{next}：新文件使用新版本，旧文件仍用旧版本解密"
+                    ),
+                    "version": view["activeVersion"],
+                }))
+            }
+            Err(e) => {
+                std::mem::take(&mut kek);
+                Err(e)
+            }
+        }
+    }
+
+    /// 用独立口令备份本机私钥（服务端只保存密文）。
+    pub fn identity_backup(&self, passphrase: &str) -> Result<serde_json::Value> {
+        if self.sync_identity()? != "MATCH" {
+            return Err(ClientError::Key("请先恢复原个人密钥，避免覆盖换机备份".into()));
+        }
+        let blob = {
+            let id = self
+                .identity
+                .lock()
+                .map_err(|_| ClientError::Key("本机身份状态锁失败".into()))?;
+            id.backup_blob(passphrase)?
+        };
+        let key_version = self
+            .api
+            .keys_me()?
+            .get("identity")
+            .and_then(|i| i.get("keyVersion"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1) as u32;
+        let out = self.api.keys_backup_put(&blob, 200_000, key_version)?;
+        Ok(serde_json::json!({
+            "status": "BACKED_UP",
+            "message": "私钥已用口令加密后备份到服务端（服务端无法解开）",
+            "result": out,
+        }))
+    }
+
+    /// 换电脑后恢复私钥：用口令解开服务端备份，并把本机身份替换为原私钥。
+    pub fn identity_restore(&self, passphrase: &str) -> Result<serde_json::Value> {
+        let identity = self.api.keys_me()?;
+        let expected = identity["identity"]["fingerprint"].as_str()
+            .ok_or_else(|| ClientError::Key("企业未登记原身份".into()))?;
+        let backup = self.api.keys_backup_get()?;
+        let blob = backup
+            .get("blob")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ClientError::Format("服务端没有私钥备份".into()))?;
+        let public_key = {
+            let mut id = self
+                .identity
+                .lock()
+                .map_err(|_| ClientError::Key("本机身份状态锁失败".into()))?;
+            id.restore_into(blob, passphrase, expected)?;
+            id.public_key_b64.clone()
+        };
+        let fp = self.local_fingerprint()?;
+        // 恢复的是原私钥：重新登记，使服务端活动公钥回到原指纹，历史密钥包才能解封
+        self.api.register_user_key(&public_key)?;
+        if identity["shared"]["kekId"].is_string() { self.join_team(false)?; }
+        self.shared.clear();
+        self.set_identity_state("MATCH");
+        Ok(serde_json::json!({
+            "status": "RESTORED",
+            "fingerprint": fp,
+            "message": "已恢复原私钥，可以解密历史共享文件",
+        }))
+    }
+
+    fn registered_local_keys(&self) -> Result<Vec<String>> {
+        let dir = self.api.client_keks()?;
+        let rows = dir["records"].as_array()
+            .ok_or_else(|| ClientError::Format("设备密钥列表格式异常".into()))?;
+        Ok(rows.iter()
+            .filter(|row| row["deviceId"].as_str() == Some(self.profile.device_id.as_str()))
+            .filter_map(|row| row["kekId"].as_str().map(str::to_owned))
+            .collect())
     }
 
     /// 把本机 KEK 元数据上报服务端（不含任何密钥材料）。
@@ -243,12 +767,23 @@ impl Client {
         device_name: &str,
     ) -> Result<(Client, ConnectResult)> {
         let mut profile = Profile::load().unwrap_or_default();
-        let same_identity = profile.server_url == server_url
+        let target_url = server_url.trim_end_matches('/').to_string();
+        // 切换账号（租户/用户名/服务地址变化）时，必须丢弃上一账号的设备身份与会话
+        let switched_account = !profile.device_id.is_empty()
+            && (profile.server_url != target_url
+                || profile.tenant_code != tenant_code
+                || profile.username != username);
+        if switched_account {
+            profile.device_id.clear();
+            profile.user_id.clear();
+            SessionState::clear();
+        }
+        let same_identity = profile.server_url == target_url
             && profile.tenant_code == tenant_code
             && profile.username == username
             && !profile.device_id.is_empty();
 
-        profile.server_url = server_url.trim_end_matches('/').to_string();
+        profile.server_url = target_url;
         profile.tenant_code = tenant_code.to_string();
         profile.username = username.to_string();
         if device_name.trim().is_empty() {
@@ -257,16 +792,26 @@ impl Client {
             profile.device_name = device_name.to_string();
         }
 
-        let mut client = Client::new(profile)?;
+        let mut client = Client::init(profile, false)?;
         let mode = if same_identity && client.try_login(tenant_code, username, password)? {
             "LOGIN"
         } else {
-            client.register(tenant_code, username, password)?;
-            "REGISTER"
+            match client.register(tenant_code, username, password) {
+                Ok(()) => "REGISTER",
+                Err(ClientError::Api { code: 40306, .. }) => {
+                    // 设备身份属于其他账号：为本账号重新生成设备密钥后重试一次
+                    let account = crate::config::account_scope(tenant_code, username);
+                    client.device = DeviceIdentity::regenerate(&account)?;
+                    client.profile.device_id.clear();
+                    client.register(tenant_code, username, password)?;
+                    "REGISTER"
+                }
+                Err(e) => return Err(e),
+            }
         };
         client.profile.last_connected_at = Some(now_ms());
         client.profile.save()?;
-        client.start_channel();
+        client.start_channel()?;
 
         let result = ConnectResult {
             server_url: client.profile.server_url.clone(),
@@ -308,7 +853,7 @@ impl Client {
         Ok(())
     }
 
-    /// 已有设备身份时用签名登录；设备被吊销会返回 false（改走重新注册）。
+    /// 已有设备身份时用签名登录；只在账号和设备不匹配时尝试按当前账号注册。
     fn try_login(&mut self, tenant: &str, username: &str, password: &str) -> Result<bool> {
         let device_id = self.profile.device_id.clone();
         if device_id.is_empty() {
@@ -338,7 +883,7 @@ impl Client {
                 Ok(true)
             }
             Err(e) => {
-                if e.is_device_disabled() || e.is_denied() {
+                if matches!(e, ClientError::Api { code: 40306, .. }) {
                     log_line("登录被拒，将重新注册设备");
                     Ok(false)
                 } else {
@@ -366,8 +911,7 @@ impl Client {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
 
-        // 加密模式由 KEK 归属决定：客户端持有本机 KEK，故始终按客户自管处理，
-        // 不再使用服务端下发的租户级模式做通道分派。
+        self.profile.tenant_mode = data["keyMode"].as_str().unwrap_or_default().to_string();
         self.api.set_token(Some(token.clone()));
         if let Some(id) = device_id {
             self.profile.device_id = id;
@@ -379,11 +923,13 @@ impl Client {
         let user_id = self.profile.user_id.clone();
 
         let state = SessionState {
+            server_url: self.profile.server_url.clone(),
             token,
             user_id,
             device_id,
             // 保守按 110 分钟有效；过期后由服务端 401 驱动重新登录
             expires_at_ms: now_ms() + 110 * 60 * 1000,
+            account: crate::config::account_scope(&self.profile.tenant_code, &self.profile.username),
         };
         state.save()?;
         Ok(())
@@ -394,6 +940,9 @@ impl Client {
         self.api.set_token(None);
         SessionState::clear();
         self.platform.clear_pending();
+        // 退出登录清零内存中的共享 KEK 缓存
+        self.shared.clear();
+        self.set_identity_state("UNKNOWN");
         if let Ok(mut ch) = self.channel.lock() {
             if let Some(c) = ch.take() {
                 c.stop();
@@ -464,6 +1013,9 @@ impl Client {
                     .unwrap_or_else(|| KeyMode::ServerManaged.as_str().to_string())
             };
             out.push(FileRow {
+                uploaded_by_me: r.get("uploadedByMe").and_then(|v| v.as_bool()).unwrap_or(false),
+                tenant_shared: r.get("tenantShared").and_then(|v| v.as_bool()).unwrap_or(false),
+                local_key_owner: r.get("localKeyOwner").and_then(|v| v.as_bool()),
                 key_mode,
                 file_id,
                 file_name: str_of(&r, "fileName"),
@@ -484,32 +1036,65 @@ impl Client {
 
     // ==================== 上传 ====================
 
-    /// 兼容入口（CLI/旧调用）：按租户模式上传，不汇报进度。
+    /// 兼容入口（CLI/旧调用）：本地加密上传，不汇报进度。
     pub fn upload(&self, path: &Path, project_id: &str) -> Result<UploadOutcome> {
         self.upload_with_progress(path, project_id, &noop_progress())
     }
 
-    /// 上传入口：租户模式决定执行端，调用方（用户）不能逐次切换。
-    ///
-    /// - [`KeyMode::ServerManaged`]：明文流直传，服务端用 OpenBao KEK 加密；
-    /// - [`KeyMode::ClientManaged`]：本机 KEK 包装 DEK，本地加密后只上传密文。
+    /// 按当前企业策略上传。
     pub fn upload_with_progress(
         &self,
         path: &Path,
         project_id: &str,
         progress: &ProgressSink,
     ) -> Result<UploadOutcome> {
-        // 客户端持有本机 KEK：上传一律本地加密后只送密文（客户自管）。
-        // 平台托管文件由服务端/PLM Web 通道产生，客户端不参与其加密。
-        self.upload_client_managed(path, project_id, progress)
+        self.refresh_upload_policy()?;
+        if self.tenant_mode() == KeyMode::ServerManaged {
+            return self.upload_server_managed(path, project_id, progress);
+        }
+        self.upload_team_with_progress(path, project_id, progress)
+    }
+
+    pub fn upload_team_with_progress(
+        &self, path: &Path, project_id: &str, progress: &ProgressSink,
+    ) -> Result<UploadOutcome> {
+        self.upload_encrypted(path, project_id, progress, new_file_id(), KeyMode::SharedKek)
+    }
+
+    /// 仅当本次失败已保留密文时返回重试 ID，同名文件也可独立重试。
+    pub fn upload_with_retry_id(
+        &self,
+        path: &Path,
+        project_id: &str,
+        progress: &ProgressSink,
+    ) -> (Result<UploadOutcome>, Option<String>) {
+        if let Err(e) = self.refresh_upload_policy() { return (Err(e), None); }
+        if self.tenant_mode() == KeyMode::ServerManaged {
+            return (self.upload_server_managed(path, project_id, progress), None);
+        }
+        let id = new_file_id();
+        self.upload_client_mode(path, project_id, progress, id, KeyMode::SharedKek)
+    }
+
+    pub fn upload_local_with_retry_id(
+        &self, path: &Path, project_id: &str, progress: &ProgressSink,
+    ) -> (Result<UploadOutcome>, Option<String>) {
+        self.upload_client_mode(path, project_id, progress, new_file_id(), KeyMode::ClientManaged)
+    }
+
+    fn upload_client_mode(
+        &self, path: &Path, project_id: &str, progress: &ProgressSink, id: String, mode: KeyMode,
+    ) -> (Result<UploadOutcome>, Option<String>) {
+        let result = self.upload_encrypted(path, project_id, progress, id.clone(), mode);
+        let retained = result.is_err()
+            && self.pending_uploads.lock().is_ok_and(|m| m.contains_key(&id));
+        (result, retained.then_some(id))
     }
 
     /// 平台托管上传：明文经 TLS 直传，服务端加密入库。
     ///
     /// 客户端不生成 DEK、不接触密钥材料；本地只记录文件摘要与服务端返回的元数据。
-    /// 客户端界面不暴露该通道（客户端上传恒为自管），保留给 PLM/服务端侧集成调用。
-    #[allow(dead_code)]
-    fn upload_server_managed(
+    pub fn upload_server_managed(
         &self,
         path: &Path,
         project_id: &str,
@@ -605,16 +1190,19 @@ impl Client {
         Ok(outcome)
     }
 
-    /// 客户自管上传：本地加密 → 本机 KEK 包装 DEK → 上传密文。
-    fn upload_client_managed(
+    /// 本地加密上传：本地生成 DEK → TRD1 加密 → 用指定模式的 KEK 包装 DEK → 只上传密文。
+    ///
+    /// - `SharedKek`（默认）：企业共享 KEK，任何持有密钥包的成员都能解密，跨设备可用；
+    /// - `ClientManaged`：本机审批，其他设备需要原电脑批准。
+    fn upload_encrypted(
         &self,
         path: &Path,
         project_id: &str,
         progress: &ProgressSink,
+        file_id: String,
+        mode: KeyMode,
     ) -> Result<UploadOutcome> {
-        let mode = KeyMode::ClientManaged;
         let started = now_ms();
-        let file_id = new_file_id();
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -652,20 +1240,32 @@ impl Client {
             let wrapped = provider.wrap_dek(&self.api, dek.expose(), &ctx)?;
             let cipher_len = fs::metadata(&cipher_tmp)?.len();
 
-            let headers = vec![
+            let mut headers = vec![
                 ("X-Tenant-Id".to_string(), self.profile.tenant_code.clone()),
                 ("X-File-Id".to_string(), file_id.clone()),
                 ("X-File-Name".to_string(), header_file_name(&file_name)),
                 ("X-Project-Id".to_string(), project.clone()),
                 (wrapped.header_name.clone(), wrapped.header_value.clone()),
-                // 服务端据此不解包 DEK，只保存客户端 KEK 包装后的 Wrapped DEK
-                ("X-Key-Mode".to_string(), "CLIENT_MANAGED".to_string()),
-                ("X-Client-Kek-Id".to_string(), self.client_provider.kek_id()),
-                (
-                    "X-Client-Kek-Version".to_string(),
-                    self.client_provider.kek_version().to_string(),
-                ),
+                // 服务端据此不解包 DEK，只保存客户端包装后的 Wrapped DEK
+                ("X-Key-Mode".to_string(), mode.as_str().to_string()),
             ];
+            match mode {
+                KeyMode::SharedKek => {
+                    headers.push(("X-Shared-Kek-Id".to_string(), wrapped.kek_id.clone()));
+                    headers.push((
+                        "X-Shared-Kek-Version".to_string(),
+                        wrapped.kek_version.to_string(),
+                    ));
+                }
+                KeyMode::ClientManaged => {
+                    headers.push(("X-Client-Kek-Id".to_string(), wrapped.kek_id.clone()));
+                    headers.push((
+                        "X-Client-Kek-Version".to_string(),
+                        wrapped.kek_version.to_string(),
+                    ));
+                }
+                KeyMode::ServerManaged => {}
+            }
             let header_refs: Vec<(&str, String)> =
                 headers.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
             progress(Progress::new("upload", 0, cipher_len));
@@ -690,6 +1290,8 @@ impl Client {
                         cipher_path: cipher_tmp.clone(),
                         wrapped_header: wrapped.header_value.clone(),
                         mode,
+                        kek_id: wrapped.kek_id.clone(),
+                        kek_version: wrapped.kek_version,
                         created_ms: now_ms(),
                     });
                     let _ = self.store.record(
@@ -794,13 +1396,24 @@ impl Client {
             ("X-Project-Id".to_string(), p.project.clone()),
             ("X-Dek-Wrapped".to_string(), p.wrapped_header.clone()),
         ];
-        if p.mode == KeyMode::ClientManaged {
-            headers.push(("X-Key-Mode".to_string(), "CLIENT_MANAGED".to_string()));
-            headers.push(("X-Client-Kek-Id".to_string(), self.client_provider.kek_id()));
-            headers.push((
-                "X-Client-Kek-Version".to_string(),
-                self.client_provider.kek_version().to_string(),
-            ));
+        match p.mode {
+            KeyMode::SharedKek => {
+                headers.push(("X-Key-Mode".to_string(), "SHARED_KEK".to_string()));
+                headers.push(("X-Shared-Kek-Id".to_string(), p.kek_id.clone()));
+                headers.push((
+                    "X-Shared-Kek-Version".to_string(),
+                    p.kek_version.to_string(),
+                ));
+            }
+            KeyMode::ClientManaged => {
+                headers.push(("X-Key-Mode".to_string(), "CLIENT_MANAGED".to_string()));
+                headers.push(("X-Client-Kek-Id".to_string(), p.kek_id.clone()));
+                headers.push((
+                    "X-Client-Kek-Version".to_string(),
+                    p.kek_version.to_string(),
+                ));
+            }
+            KeyMode::ServerManaged => {}
         }
         let header_refs: Vec<(&str, String)> =
             headers.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
@@ -816,18 +1429,18 @@ impl Client {
             Ok(v) => v,
             Err(e) => {
                 // 放回待重试队列，保持可再次重试
-                self.remember_pending_upload(PendingUpload { created_ms: now_ms(), ..p });
                 let _ = self.store.record(
                     crate::store::OP_UPLOAD,
                     file_id,
-                    "",
-                    0,
-                    KeyMode::ServerManaged.as_str(),
+                    &p.file_name,
+                    p.size,
+                    p.mode.as_str(),
                     "FAIL",
                     "UPLOAD",
                     &e.to_string(),
                     now_ms() - started,
                 );
+                self.remember_pending_upload(PendingUpload { created_ms: now_ms(), ..p });
                 return Err(e);
             }
         };
@@ -918,6 +1531,25 @@ impl Client {
         result.map(|_| size)
     }
 
+    pub fn set_sharing(&self, file_id: &str, shared: bool) -> Result<()> {
+        self.api.post(&format!("/api/v1/files/{file_id}/sharing"), &serde_json::json!({"shared": shared}))?;
+        Ok(())
+    }
+
+    /// 仅在用户明确选择申请解密后调用，失败不得降级为本地解密。
+    pub fn request_plain(&self, file_id: &str, path: &Path, progress: &ProgressSink) -> Result<DownloadResult> {
+        let mode = self.file_key_mode(file_id)?;
+        // 企业共享密钥文件由本机密钥包直接解封，无需向其他设备申请授权
+        if mode == KeyMode::SharedKek {
+            return self.download_with_progress(file_id, path, progress);
+        }
+        if mode != KeyMode::ClientManaged {
+            return Err(ClientError::Config("文件保护方式已变化，请刷新列表".into()));
+        }
+        self.download_plain(KeyMode::ClientManaged, file_id, path, now_ms(), progress)
+            .map(DownloadResult::Completed)
+    }
+
     /// 下载入口：文件实际加密模式决定执行端。
     ///
     /// - SERVER_MANAGED：服务端解出明文后直接下载（无需客户端参与）；
@@ -932,7 +1564,7 @@ impl Client {
         let mode = self.file_key_mode(file_id)?;
         if mode == KeyMode::ServerManaged {
             return self
-                .download_server_managed(file_id, out_path, started, progress)
+                .download_plain(mode, file_id, out_path, started, progress)
                 .map(DownloadResult::Completed);
         }
         let ctx = self.key_context(file_id, &file_name_of(out_path, file_id));
@@ -1011,16 +1643,17 @@ impl Client {
     /// 平台托管下载：服务端自动解密后流式返回明文，客户端只做摘要校验。
     ///
     /// 客户端不持有 DEK，也不落任何临时密文。
-    fn download_server_managed(
+    fn download_plain(
         &self,
+        mode: KeyMode,
         file_id: &str,
         out_path: &Path,
         started: i64,
         progress: &ProgressSink,
     ) -> Result<DownloadOutcome> {
-        let mode = KeyMode::ServerManaged;
         let file_name = file_name_of(out_path, file_id);
-        progress(Progress::new("download", 0, 0));
+        let stage = if mode == KeyMode::ClientManaged { "approval" } else { "download" };
+        progress(Progress::new(stage, 0, 0));
         let downloaded = self.api.download_plain_to(file_id, out_path, |done| {
             progress(Progress::new("download", done, 0))
         });
@@ -1045,7 +1678,7 @@ impl Client {
 
         let (_, actual) = hash_file(out_path)?;
         let actual_hex = to_hex(&actual);
-        let verified = expected_sha.is_empty() || expected_sha.eq_ignore_ascii_case(&actual_hex);
+        let verified = expected_sha.eq_ignore_ascii_case(&actual_hex);
         if !verified {
             let _ = fs::remove_file(out_path);
             self.report_decrypt(file_id, "", false, "PLAIN_SHA_MISMATCH");
@@ -1295,11 +1928,13 @@ impl Client {
     }
 
     pub fn reregister(&mut self, password: &str) -> Result<ConnectResult> {
-        self.device = DeviceIdentity::regenerate()?;
+        let account = crate::config::account_scope(&self.profile.tenant_code, &self.profile.username);
+        self.device = DeviceIdentity::regenerate(&account)?;
         self.profile.device_id.clear();
         let tenant = self.profile.tenant_code.clone();
         let username = self.profile.username.clone();
         self.register(&tenant, &username, password)?;
+        self.start_channel()?;
         self.profile.save()?;
         Ok(ConnectResult {
             server_url: self.profile.server_url.clone(),
@@ -1370,6 +2005,9 @@ impl Client {
             .kek
             .lock()
             .map_err(|_| ClientError::Key("本机 KEK 状态锁失败".into()))?;
+        if k.kek_id().is_empty() {
+            return Err(ClientError::Key("历史单机密钥不可用，请恢复本设备备份后重新登录".into()));
+        }
         Ok(k.info())
     }
 
@@ -1434,7 +2072,7 @@ impl Client {
             .lock()
             .map_err(|_| ClientError::Key("本机 KEK 状态锁失败".into()))?;
         let path = if dest.trim().is_empty() {
-            ClientKek::backup_path_default()?
+            k.backup_path_default()
         } else {
             PathBuf::from(dest)
         };
@@ -1444,14 +2082,12 @@ impl Client {
 
     /// 从备份恢复本机 KEK。
     pub fn client_kek_restore(&self, src: &str) -> Result<()> {
+        let registered = self.registered_local_keys()?;
         let mut k = self
             .kek
             .lock()
             .map_err(|_| ClientError::Key("本机 KEK 状态锁失败".into()))?;
-        k.restore(Path::new(src))?;
-        drop(k);
-        let _ = self.register_kek_metadata();
-        Ok(())
+        k.restore(Path::new(src), &registered)
     }
 
     /// 服务端登记的本机 KEK 元数据。
@@ -1501,7 +2137,12 @@ impl Client {
     }
 
     pub fn set_policy(&self, policy: Policy) -> Result<()> {
-        policy.save()
+        let guard = self.channel.lock()
+            .map_err(|_| ClientError::Config("通道状态锁失败".into()))?;
+        match guard.as_ref() {
+            Some(channel) => channel.set_policy(policy),
+            None => policy.save(),
+        }
     }
 
     // ==================== 内部 ====================
@@ -1520,6 +2161,7 @@ impl Client {
         match mode {
             KeyMode::ServerManaged => Ok(&self.platform),
             KeyMode::ClientManaged => Ok(&self.client_provider),
+            KeyMode::SharedKek => Ok(&self.shared),
         }
     }
 

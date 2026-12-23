@@ -2,6 +2,7 @@ package com.mileworks.security.web;
 
 import com.mileworks.security.audit.AuditService;
 import com.mileworks.security.auth.GrantCrypto;
+import com.mileworks.security.auth.MemberPassword;
 import com.mileworks.security.common.Errors;
 import com.mileworks.security.common.R;
 import com.mileworks.security.config.SecurityProperties;
@@ -53,6 +54,7 @@ public class SecurityHandler {
     private final javax.sql.DataSource dataSource;
     private final ClientKekService clientKeks;
     private final ClientChannelService channel;
+    private final SharedKeyService sharedKeks;
 
     public SecurityHandler(TenantService tenants, DeviceService devices, SessionService sessions,
                            FileService files, GrantService grants, AuditService audit,
@@ -63,7 +65,8 @@ public class SecurityHandler {
                            TransportKeyService transport,
                            javax.sql.DataSource dataSource,
                            ClientKekService clientKeks,
-                           ClientChannelService channel) {
+                           ClientChannelService channel,
+                           SharedKeyService sharedKeks) {
         this.tenants = tenants;
         this.devices = devices;
         this.sessions = sessions;
@@ -80,6 +83,7 @@ public class SecurityHandler {
         this.dataSource = dataSource;
         this.clientKeks = clientKeks;
         this.channel = channel;
+        this.sharedKeks = sharedKeks;
     }
 
     // ============ 公共 ============
@@ -166,6 +170,7 @@ public class SecurityHandler {
 
         String deviceId = str(body, "deviceId");
         SecDevice d = devices.requireActive(code, deviceId);
+        if (!u.getId().equals(d.getUserId())) throw Errors.biz(Errors.DEVICE_MISMATCH, "设备与登录账号不匹配");
         String nonce = str(body, "nonce");
         long ts = longVal(body, "ts");
         PublicKey pub = GrantCrypto.parsePublicKey(d.getPublicKey());
@@ -189,6 +194,9 @@ public class SecurityHandler {
 
     /** dev 模式：自动创建用户；生产模式必须先由控制台或 PLM 同步创建用户 */
     private void syncUserIfNeeded(String tenantCode, String username, String password) {
+        if (!"ACTIVE".equals(tenants.getByCode(tenantCode).getStatus())) {
+            throw Errors.biz(Errors.NO_PERMISSION, "企业已停用");
+        }
         if (username == null || password == null) throw Errors.biz(Errors.BAD_REQUEST, "缺少用户名或密码");
         SecUser u = userMapper.selectOne(new LambdaQueryWrapper<SecUser>()
                 .eq(SecUser::getTenantId, tenantCode).eq(SecUser::getUsername, username)
@@ -209,6 +217,15 @@ public class SecurityHandler {
             u.setDelFlag(0);
             u.setCreateTime(LocalDateTime.now());
             userMapper.insert(u);
+        } else {
+            if (!"ACTIVE".equals(u.getStatus())) throw Errors.biz(Errors.NO_PERMISSION, "账号已停用");
+            if (u.getPasswordHash() == null) {
+                if (!props.getAuth().isDevMode()) {
+                    throw Errors.biz(Errors.NO_PERMISSION, "请联系管理员在租户详情中设置登录密码");
+                }
+            } else if (!MemberPassword.matches(password, u.getPasswordHash())) {
+                throw Errors.biz(Errors.UNAUTHORIZED, "用户名或密码错误");
+            }
         }
     }
 
@@ -228,6 +245,7 @@ public class SecurityHandler {
             if (id.equals(admin.deviceId())) {
                 throw Errors.biz(Errors.BAD_REQUEST, "不能吊销当前正在使用的设备，请从其他设备或管理控制台操作");
             }
+            if (!isAdmin(admin.tenantId(), admin.userId())) throw Errors.biz(Errors.NO_PERMISSION, "需要租户管理员权限");
             devices.disable(admin.tenantId(), id, str(body, "reason"));
             sessions.revokeByDevice(admin.tenantId(), id);
             audit.record(admin.tenantId(), "DEVICE_DISABLE", "OK", admin.userId(), null,
@@ -281,7 +299,9 @@ public class SecurityHandler {
                 userId = session.userId();
                 deviceId = session.deviceId();
             }
-            // 明文上传 = 平台 KEK 托管通道（服务端加密），与租户模式无关
+            if (!TenantService.SERVER_MANAGED.equals(tenants.keyModeOf(tenantId))) {
+                throw Errors.biz(Errors.CONFLICT, "企业已启用客户自管，请使用最新客户端在本机加密");
+            }
             Flux<DataBuffer> body = req.bodyToFlux(DataBuffer.class);
             InputStream in = FluxStreams.from(body);
             SecFile f = files.upload(tenantId, fileId, fileName, plmFileId, plmInstanceId,
@@ -314,11 +334,23 @@ public class SecurityHandler {
     public Mono<ServerResponse> getFile(ServerRequest req) {
         return Mono.fromCallable(() -> {
             SessionService.Session s = sessions.require(bearer(req));
-            SecFile f = files.require(s.tenantId(), req.pathVariable("id"));
-            files.requireAuthz(s.tenantId(), f.getFileId(), s.userId(), false);
+            SecFile f = files.requireMemberRead(s.tenantId(), req.pathVariable("id"), s.userId(), false);
             return R.ok(fileView(f));
         }).subscribeOn(Schedulers.boundedElastic()).flatMap(this::ok)
                 .onErrorResume(this::handleError);
+    }
+
+    public Mono<ServerResponse> shareFile(ServerRequest req) {
+        return req.bodyToMono(Map.class).defaultIfEmpty(Map.of()).flatMap(body -> Mono.fromCallable(() -> {
+            SessionService.Session s = sessions.require(bearer(req));
+            if (!(body.get("shared") instanceof Boolean shared)) throw Errors.biz(Errors.BAD_REQUEST, "请选择共享范围");
+            String id = req.pathVariable("id");
+            files.share(s.tenantId(), id, s.userId(), shared);
+            audit.record(s.tenantId(), shared ? "SHARE_TENANT" : "UNSHARE_TENANT", "OK",
+                    s.userId(), null, s.deviceId(), null, id, null, null, null, null,
+                    ip(req.exchange().getRequest()), null, null, null, null);
+            return R.ok(Map.of("tenantShared", shared));
+        }).subscribeOn(Schedulers.boundedElastic())).flatMap(this::ok).onErrorResume(this::handleError);
     }
 
     public Mono<ServerResponse> listFiles(ServerRequest req) {
@@ -326,12 +358,23 @@ public class SecurityHandler {
             SessionService.Session s = sessions.require(bearer(req));
             long page = parseLong(req.queryParam("page").orElse("1"), 1);
             long size = parseLong(req.queryParam("size").orElse("20"), 20);
-            Map<String, Object> p = files.list(s.tenantId(), page, size, req.queryParam("projectId").orElse(null));
+            Map<String, Object> p = files.listForMember(s.tenantId(), s.userId(), page, size, req.queryParam("projectId").orElse(null));
             @SuppressWarnings("unchecked")
             List<SecFile> rows = (List<SecFile>) p.get("records");
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("total", p.get("total"));
-            out.put("records", rows.stream().map(this::fileView).toList());
+            Set<ClientKekService.KeyRef> localKeys = rows.stream()
+                    .anyMatch(f -> TenantService.CLIENT_MANAGED.equals(f.getKeyMode()))
+                    ? clientKeks.deviceKeys(s.tenantId(), s.deviceId()) : Set.of();
+            out.put("records", rows.stream().map(f -> {
+                Map<String, Object> view = fileView(f);
+                view.put("uploadedByMe", s.userId().equals(f.getUploaderId()));
+                if (TenantService.CLIENT_MANAGED.equals(f.getKeyMode())) {
+                    view.put("localKeyOwner", localKeys.contains(
+                            new ClientKekService.KeyRef(f.getClientKekId(), f.getClientKekVersion())));
+                }
+                return view;
+            }).toList());
             return R.ok(out);
         }).subscribeOn(Schedulers.boundedElastic()).flatMap(this::ok)
                 .onErrorResume(this::handleError);
@@ -349,9 +392,12 @@ public class SecurityHandler {
     public Mono<ServerResponse> download(ServerRequest req) {
         return Mono.fromCallable(() -> {
             SessionService.Session s = sessions.require(bearer(req));
-            SecFile f = files.require(s.tenantId(), req.pathVariable("id"));
-            files.requireAuthz(s.tenantId(), f.getFileId(), s.userId(), false);
-            if (!"CLIENT_MANAGED".equals(f.getKeyMode()) && !isAdmin(s.tenantId(), s.userId())) {
+            SecFile f = files.requireClientRead(s.tenantId(), req.pathVariable("id"), s.userId(), false);
+            if ("SHARED_KEK".equals(f.getKeyMode())) {
+                sharedKeks.requireActiveEnvelope(s.tenantId(), s.userId(), s.deviceId(),
+                        f.getSharedKekId(), f.getSharedKekVersion());
+            }
+            if ("SERVER_MANAGED".equals(f.getKeyMode()) && !isAdmin(s.tenantId(), s.userId())) {
                 throw Errors.biz(Errors.NO_PERMISSION,
                         "托管模式密文下载仅限运维（ADMIN）角色，请改用明文下载接口");
             }
@@ -391,16 +437,12 @@ public class SecurityHandler {
         return Mono.fromCallable(() -> {
             SessionService.Session s = sessions.require(bearer(req));
             String fileId = req.pathVariable("id");
-            files.requireAuthz(s.tenantId(), fileId, s.userId(), true);
-            SecFile f = files.require(s.tenantId(), fileId);
-            String opType = req.queryParam("opType").orElse("PREVIEW");
-            // 申请方：显式传入优先，其次 X-Caller，缺省按业务系统（PLM）处理，
-            // 供客户端授权策略按来源判定
-            String requester = req.queryParam("requester")
-                    .or(() -> java.util.Optional.ofNullable(
-                            req.headers().firstHeader("X-Caller")))
-                    .orElse("PLM");
-            String reason = req.queryParam("reason").orElse(null);
+            SecFile f = files.requireMemberRead(s.tenantId(), fileId, s.userId(), true);
+            // 面向成员的接口返回完整原件，统一按下载处理，不信任前端声明的来源与用途。
+            String opType = "DOWNLOAD";
+            String requester = "MEMBER";
+            SecUser member = userMapper.selectById(s.userId());
+            String reason = "企业成员 " + (member == null ? s.userId() : member.getUsername()) + " 申请下载明文";
             String clientIp = ip(req.exchange().getRequest());
 
             byte[] plain;
@@ -412,6 +454,8 @@ public class SecurityHandler {
                     byte[] dek = channel.requestDek(s.tenantId(), f, deviceId, opType,
                             requester, reason, clientIp);
                     try (InputStream in = files.openCipher(f)) {
+                        sessions.require(bearer(req));
+                        files.requireMemberRead(s.tenantId(), fileId, s.userId(), true);
                         plain = crypto.decryptBytesWithDek(in, dek);
                     } finally {
                         Arrays.fill(dek, (byte) 0);
@@ -446,42 +490,53 @@ public class SecurityHandler {
     }
 
     /**
-     * 客户端取回自己的 Wrapped DEK（仅 CLIENT_MANAGED，且必须是持有该 KEK 的设备）。
+     * 客户端取回自己的 Wrapped DEK。
      *
-     * <p>返回值中的 wrappedDek 由客户端 KEK 加密，服务端无法解开；
-     * 传输仍需 TLS + 会话认证，且只有 KEK 归属设备可取。</p>
+     * <p>两条客户端密钥路径：</p>
+     * <ul>
+     *   <li>CLIENT_MANAGED（历史单机模式）：只有持有该 KEK 的设备可取；</li>
+     *   <li>SHARED_KEK（模式二）：任何持有该版本有效密钥包且具备解密授权的成员可取，
+     *       这正是“换电脑也能解密”的关键，但服务端仍然拿不到 KEK 或私钥。</li>
+     * </ul>
      *
-     * <p>这里刻意不做「用户对该文件的授权」校验：反向授权审批的典型场景就是
-     * 请求方（PLM/控制台）尚无该文件权限、由 KEK 归属设备审批放行；
-     * 若在此处要求授权，审批时客户端取不到 Wrapped DEK，会形成死锁。
-     * 真正的访问边界是「设备是否为该 KEK 的唯一归属设备」，见下方 DEVICE_MISMATCH 校验。</p>
+     * <p>这里刻意不对审批申请做用户授权校验的原因见原有说明：
+     * 反向授权场景下请求方可能尚无该文件权限，由持有者审批放行。</p>
      */
     public Mono<ServerResponse> wrappedDek(ServerRequest req) {
         return Mono.fromCallable(() -> {
             SessionService.Session s = sessions.require(bearer(req));
             String fileId = req.pathVariable("id");
-            SecFile f = files.require(s.tenantId(), fileId);
-            if (!"CLIENT_MANAGED".equals(f.getKeyMode())) {
-                throw Errors.biz(Errors.BAD_REQUEST, "该文件由服务端托管密钥，无需客户端解包");
-            }
-            String owner = clientKeks.deviceOf(s.tenantId(), f.getClientKekId(),
-                    f.getClientKekVersion());
-            if (!owner.equals(s.deviceId())) {
-                throw Errors.biz(Errors.DEVICE_MISMATCH, "只有持有该 KEK 的设备可以取回密钥材料");
-            }
+            SecFile f = files.requireClientRead(s.tenantId(), fileId, s.userId(), true);
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("fileId", f.getFileId());
             out.put("fileName", f.getFileName());
             out.put("keyMode", f.getKeyMode());
-            out.put("kekId", f.getClientKekId());
-            out.put("kekVersion", f.getClientKekVersion());
-            out.put("wrappedDek", f.getWrappedDek());
             out.put("algorithm", f.getAlgorithm());
             out.put("formatVersion", f.getFormatVersion());
             out.put("chunkSize", f.getChunkSize());
             out.put("chunkCount", f.getChunkCount());
             out.put("plainSize", f.getPlainSize());
             out.put("plainSha256", f.getPlainSha256());
+            out.put("wrappedDek", f.getWrappedDek());
+
+            if ("SHARED_KEK".equals(f.getKeyMode())) {
+                // 企业共享密钥：文件授权 + 该版本密钥包都必须有效
+                sharedKeks.requireActiveEnvelope(s.tenantId(), s.userId(), s.deviceId(),
+                        f.getSharedKekId(), f.getSharedKekVersion());
+                out.put("kekId", f.getSharedKekId());
+                out.put("kekVersion", f.getSharedKekVersion());
+            } else if ("CLIENT_MANAGED".equals(f.getKeyMode())) {
+                String owner = clientKeks.deviceOf(s.tenantId(), f.getClientKekId(),
+                        f.getClientKekVersion());
+                if (!owner.equals(s.deviceId())) {
+                    throw Errors.biz(Errors.DEVICE_MISMATCH, "只有持有该 KEK 的设备可以取回密钥材料");
+                }
+                out.put("kekId", f.getClientKekId());
+                out.put("kekVersion", f.getClientKekVersion());
+            } else {
+                throw Errors.biz(Errors.BAD_REQUEST, "该文件由服务端托管密钥，无需客户端解包");
+            }
+
             audit.record(s.tenantId(), "CLIENT_DEK_FETCH", "OK", s.userId(), null,
                     s.deviceId(), null, f.getFileId(), f.getFileName(), f.getProjectId(),
                     req.headers().firstHeader("X-Request-Id"), null,
@@ -631,6 +686,8 @@ public class SecurityHandler {
         String keyModeHeader = req.headers().firstHeader("X-Key-Mode");
         String clientKekId = req.headers().firstHeader("X-Client-Kek-Id");
         String clientKekVersionHeader = req.headers().firstHeader("X-Client-Kek-Version");
+        String sharedKekId = req.headers().firstHeader("X-Shared-Kek-Id");
+        String sharedKekVersionHeader = req.headers().firstHeader("X-Shared-Kek-Version");
 
         if (tenantId == null || fileId == null || fileName == null) {
             return badRequest("缺少 X-Tenant-Id / X-File-Id / X-File-Name");
@@ -639,9 +696,10 @@ public class SecurityHandler {
             return badRequest("缺少 X-Dek-Wrapped（DEK 必须用包装密钥加密后提交）");
         }
         boolean clientManaged = "CLIENT_MANAGED".equalsIgnoreCase(keyModeHeader);
-        if (keyModeHeader != null && !keyModeHeader.isBlank() && !clientManaged
+        boolean sharedKek = "SHARED_KEK".equalsIgnoreCase(keyModeHeader);
+        if (keyModeHeader != null && !keyModeHeader.isBlank() && !clientManaged && !sharedKek
                 && !"SERVER_MANAGED".equalsIgnoreCase(keyModeHeader)) {
-            return badRequest("X-Key-Mode 仅支持 SERVER_MANAGED / CLIENT_MANAGED");
+            return badRequest("X-Key-Mode 仅支持 SERVER_MANAGED / CLIENT_MANAGED / SHARED_KEK");
         }
         if (clientManaged) {
             if (clientKekId == null || clientKekId.isBlank()
@@ -650,6 +708,15 @@ public class SecurityHandler {
             }
             if (!clientKekId.matches("[A-Za-z0-9._-]{4,64}")) {
                 return badRequest("X-Client-Kek-Id 格式非法");
+            }
+        }
+        if (sharedKek) {
+            if (sharedKekId == null || sharedKekId.isBlank()
+                    || sharedKekVersionHeader == null || sharedKekVersionHeader.isBlank()) {
+                return badRequest("企业共享密钥模式必须提供 X-Shared-Kek-Id / X-Shared-Kek-Version");
+            }
+            if (!sharedKekId.matches("[A-Za-z0-9._-]{4,64}")) {
+                return badRequest("X-Shared-Kek-Id 格式非法");
             }
         }
 
@@ -691,6 +758,19 @@ public class SecurityHandler {
                             plmInstanceId, projectId, session.userId(), level,
                             clientKekId, kekVersion, wrappedDek, cipherTmp);
                     clientKeks.touch(tenantId, session.deviceId(), clientKekId, kekVersion);
+                } else if (sharedKek) {
+                    int kekVersion;
+                    try {
+                        kekVersion = Integer.parseInt(sharedKekVersionHeader.trim());
+                    } catch (NumberFormatException e) {
+                        throw Errors.biz(Errors.BAD_REQUEST, "X-Shared-Kek-Version 必须为整数");
+                    }
+                    // 共享 KEK 必须是当前活动版本，且上传者持有该版本的有效密钥包
+                    sharedKeks.requireActiveKek(tenantId, sharedKekId, kekVersion);
+                    sharedKeks.requireActiveEnvelope(tenantId, session.userId(), session.deviceId(), sharedKekId, kekVersion);
+                    f = files.uploadSharedKekCipher(tenantId, fileId, fileName, plmFileId,
+                            plmInstanceId, projectId, session.userId(), level,
+                            sharedKekId, kekVersion, wrappedDek, cipherTmp);
                 } else {
                     dek = transport.unwrapDek(wrappedDek);
                     f = files.uploadCipher(tenantId, fileId, fileName, plmFileId,
@@ -739,6 +819,7 @@ public class SecurityHandler {
     public Mono<ServerResponse> revokeAuthz(ServerRequest req) {
         return req.bodyToMono(Map.class).flatMap(body -> Mono.fromCallable(() -> {
             SessionService.Session s = sessions.require(bearer(req));
+            if (!isAdmin(s.tenantId(), s.userId())) throw Errors.biz(Errors.NO_PERMISSION, "需要企业管理员权限");
             int n = files.revoke(s.tenantId(), req.pathVariable("fid"), req.pathVariable("uid"),
                     s.userId(), str(body, "reason"), grantMapper);
             audit.record(s.tenantId(), "AUTHZ_REVOKE", "OK", s.userId(), null, s.deviceId(),
@@ -775,6 +856,9 @@ public class SecurityHandler {
         m.put("securityLevel", f.getSecurityLevel());
         m.put("keyVersion", f.getKeyVersion());
         m.put("keyMode", f.getKeyMode());
+        m.put("sharedKekId", f.getSharedKekId());
+        m.put("sharedKekVersion", f.getSharedKekVersion());
+        m.put("tenantShared", Boolean.TRUE.equals(f.getTenantShared()));
         m.put("encryptionVersion", f.getEncryptionVersion());
         m.put("createdAt", f.getCreateTime().toString());
         // 不含 wrappedDek / objectKey / keyName

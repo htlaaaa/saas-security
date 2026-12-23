@@ -12,6 +12,7 @@ import com.mileworks.security.entity.SecClientSession;
 import com.mileworks.security.entity.SecFile;
 import com.mileworks.security.mapper.SecClientAuthRequestMapper;
 import com.mileworks.security.mapper.SecClientSessionMapper;
+import com.mileworks.security.mapper.SecSessionMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.socket.WebSocketSession;
@@ -50,6 +51,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class ClientChannelService {
 
     private final SecClientSessionMapper sessionMapper;
+    private final SecSessionMapper memberSessions;
     private final SecClientAuthRequestMapper requestMapper;
     private final AuditService audit;
     private final SecurityProperties props;
@@ -61,11 +63,12 @@ public class ClientChannelService {
     /** requestId → 等待中的决定 */
     private final Map<String, CompletableFuture<Decision>> pending = new ConcurrentHashMap<>();
 
-    public ClientChannelService(SecClientSessionMapper sessionMapper,
+    public ClientChannelService(SecClientSessionMapper sessionMapper, SecSessionMapper memberSessions,
                                SecClientAuthRequestMapper requestMapper,
                                AuditService audit,
                                SecurityProperties props) {
         this.sessionMapper = sessionMapper;
+        this.memberSessions = memberSessions;
         this.requestMapper = requestMapper;
         this.audit = audit;
         this.props = props;
@@ -266,7 +269,7 @@ public class ClientChannelService {
     public byte[] requestDek(String tenantId, SecFile f, String deviceId, String opType,
                              String requester, String reason, String ip) {
         Conn conn = connections.get(deviceId);
-        if (conn == null || !conn.ws.isOpen()) {
+        if (conn == null || !conn.ws.isOpen() || !memberSessions.activeChannel(tenantId, deviceId, conn.sessionId)) {
             audit.record(tenantId, "CLIENT_AUTH_REQUEST", "FAIL", null, null, deviceId, null,
                     f.getFileId(), f.getFileName(), f.getProjectId(), null, null, ip,
                     null, null, String.valueOf(Errors.CLIENT_OFFLINE), "客户端离线，拒绝解密");
@@ -371,14 +374,18 @@ public class ClientChannelService {
 
         byte[] dek;
         try {
+            if (!memberSessions.activeChannel(tenantId, deviceId, conn.sessionId)) {
+                throw Errors.biz(Errors.AUTHZ_REVOKED, "审批设备的登录已失效");
+            }
             dek = decryptOaep(kp.getPrivate(), d.dekCipher());
         } catch (Exception e) {
             requestMapper.update(null, new LambdaUpdateWrapper<SecClientAuthRequest>()
                     .eq(SecClientAuthRequest::getRequestId, requestId)
                     .set(SecClientAuthRequest::getStatus, "FAILED")
-                    .set(SecClientAuthRequest::getErrorCode, "DEK_UNWRAP_FAILED")
-                    .set(SecClientAuthRequest::getErrorMessage, "DEK 解包失败")
+                    .set(SecClientAuthRequest::getErrorCode, e instanceof Errors.BizException ? "SESSION_REVOKED" : "DEK_UNWRAP_FAILED")
+                    .set(SecClientAuthRequest::getErrorMessage, e instanceof Errors.BizException ? e.getMessage() : "DEK 解包失败")
                     .set(SecClientAuthRequest::getUpdateTime, LocalDateTime.now()));
+            if (e instanceof Errors.BizException business) throw business;
             throw Errors.biz(Errors.BAD_REQUEST, "客户端回传的 DEK 无法解包");
         } finally {
             // DEK 密文不再保留

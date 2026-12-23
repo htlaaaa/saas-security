@@ -28,10 +28,14 @@ public class SecFile {
     private String keyName;
     private Integer keyVersion;
     private String wrappedDek;
-    /** SERVER_MANAGED / CLIENT_MANAGED：文件创建时确定，解密路径必须与之一致 */
+    /** SERVER_MANAGED / CLIENT_MANAGED / SHARED_KEK：文件创建时确定，解密路径必须与之一致 */
     private String keyMode;
+    private Boolean tenantShared;
     private String clientKekId;
     private Integer clientKekVersion;
+    /** 模式二：企业共享 KEK 归属（wrappedDek 由该版本 KEK 包装） */
+    private String sharedKekId;
+    private Integer sharedKekVersion;
     private Integer encryptionVersion;
     private String projectId;
     private String uploaderId;
